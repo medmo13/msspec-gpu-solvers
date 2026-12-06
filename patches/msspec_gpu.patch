@@ -1740,14 +1740,14 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +# options.mk adds EXTRA_OBJECTS to the .so prerequisites and EXTRA_LINK_FLAGS
 +# to the f2py command. Other .mk files leave both empty.
 +EXTRA_OBJECTS = $(BUILDDIR)/msspec_v2_gpu.o
-+EXTRA_LINK_FLAGS = -lcudart -lcublas -lcusolver -lmagma
++EXTRA_LINK_FLAGS = -lcudart -lcublas -lcublasLt -lcusolver -lmagma
 +EXTRA_LDFLAGS = -Wl,--no-as-needed
 +
  include ../../../options.mk
 +
-+$(BUILDDIR)/msspec_v2_gpu.o: ../../../../../../src/solver/msspec_v2_gpu.cu
++$(BUILDDIR)/msspec_v2_gpu.o: ../../../../../../src/solver/msspec_v2_gpu.cu ../../../../../../src/solver/half_lu.cuh ../../../../../../src/solver/lblock_lu.cuh
 +	mkdir -p $(dir $@)
-+	/usr/bin/nvcc -arch=sm_86 -O2 -Xcompiler=-fPIC -c $< -o $@
++	/usr/bin/nvcc -arch=sm_86 -O3 -Xcompiler=-fPIC -c $< -o $@
 diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/options.mk b/msspec_python3/src/options.mk
 --- a/msspec_python3/src/options.mk	2025-02-26 13:07:29.000000000 +0100
 +++ b/msspec_python3/src/options.mk	2026-11-18 21:44:22.230047979 +0100

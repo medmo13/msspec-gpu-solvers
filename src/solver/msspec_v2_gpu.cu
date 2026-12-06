@@ -1,16 +1,21 @@
-/* MSSPEC V2 GPU solver, step 1d: FP32 matrix on the device with FP32 LU by cuSOLVER
- * or by MAGMA 2.9, FP16-stored matrix with the blocked LU (half_lu.cuh), and
- * (the *_refined methods only) resident FP64 refinement.
+/* MSSPEC V2 GPU solver: FP32 matrix on the device with FP32 LU by cuSOLVER or
+ * MAGMA 2.9, uniform FP16-storage blocked LU (half_lu.cuh), angular-momentum-
+ * partitioned 2x2 block FP16/INT8 dense LU (lblock_lu.cuh), and (for *_refined
+ * methods) resident FP64 iterative refinement.
  *
  * Methods (value of MSSPEC_V2_GPU_METHOD):
- *   cusolver_refined    FP32 LU, then FP64 residual refinement on the GPU
- *   cusolver_unrefined  FP32 LU only, result cast to FP64
- *   magma_refined       as cusolver_refined, LU by magma_cgetrf_gpu / magma_cgetrs_gpu
- *   magma_unrefined     as cusolver_unrefined, LU by MAGMA
- *   own_refined         FP16-stored matrix (4 n^2 bytes), half_lu LU, then the same refinement
- *   own_unrefined       as own_refined, without refinement
- *   magma_host_refined  FP32 matrix in pinned host memory (8 n^2 bytes), LU by MAGMA magma_cgetrf
- *                       (CPU interface, hybrid), solve by LAPACK cgetrs_ on the host, then the same refinement
+ *   cusolver_refined     FP32 LU, then FP64 residual refinement on the GPU
+ *   cusolver_unrefined   FP32 LU only, result cast to FP64
+ *   magma_refined        as cusolver_refined, LU by magma_cgetrf_gpu / magma_cgetrs_gpu
+ *   magma_unrefined      as cusolver_unrefined, LU by MAGMA
+ *   fp16_lu_refined      uniform FP16-storage LU (4 n^2 bytes) + FP64 refinement (< 0.001%)
+ *                        (backward-compatible alias: own_refined)
+ *   fp16_lu              uniform FP16-storage LU (4 n^2 bytes) without refinement
+ *                        (backward-compatible alias: own_unrefined)
+ *   lblock_fp16_int8     l-partitioned 2x2 block FP16/INT8 dense LU without refinement
+ *                        (default MSSPEC_V2_LBLOCK_TAU=2.5e-2; never refined)
+ *   magma_host_refined   FP32 matrix in pinned host memory (8 n^2 bytes), LU by MAGMA magma_cgetrf
+ *                        (CPU interface, hybrid), solve by LAPACK cgetrs_ on the host, then refinement
  *   magma_host_unrefined as magma_host_refined, without refinement
  * Any other value is refused by msspec_v2_gpu_begin_ (exit code 3).
  *
@@ -22,9 +27,9 @@
  *
  * The n x n matrix is never built on the host and never copied host to device.
  * The small per-pair data (YPAIR, HPAIR, ATTPAIR), the descriptors and the
- * Gaunt cache are prepared on the host in Fortran, as in the earlier GPU version, and uploaded.
+ * Gaunt cache are prepared on the host in Fortran, as in V1, and uploaded.
  * The refinement residual regenerates each column tile on the device from the
- * pair data kept from column time, as in the earlier GPU version (ped_assembly.cu).
+ * pair data kept from column time, as in V1 ped_assembly.cu.
  *
  * Early start: a constructor (run when the library is loaded) starts a pthread
  * that sets the device and creates the stream and the cuBLAS and cuSOLVER
@@ -45,12 +50,15 @@
  *   MSSPEC_V2_GPU method=<m> n=<n> nrhs=<k> init_wait_s=<> build_s=<> lu_s=<> refine_iters=<> refine_s=<>
  */
 #include <cuComplex.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cusolverDn.h>
 #include <magma_v2.h>
 
 #include "half_lu.cuh"
+#include "lblock_lu.cuh"
 
 #include <math.h>
 #include <pthread.h>
@@ -71,8 +79,9 @@
 
 enum { V2_NONE = 0, V2_REFINED = 1, V2_UNREFINED = 2,
        V2_MAGMA_REFINED = 3, V2_MAGMA_UNREFINED = 4,
-       V2_OWN_REFINED = 5, V2_OWN_UNREFINED = 6,
-       V2_MAGMA_HOST_REFINED = 7, V2_MAGMA_HOST_UNREFINED = 8 };
+       V2_FP16_LU_REFINED = 5, V2_FP16_LU = 6,
+       V2_MAGMA_HOST_REFINED = 7, V2_MAGMA_HOST_UNREFINED = 8,
+       V2_LBLOCK_FP16_INT8 = 9 };
 
 /* LAPACK cgetrs (OpenBLAS/reference LAPACK, Fortran linkage). trans_len is the hidden length of trans. */
 extern "C" void cgetrs_(const char *trans, const int *n, const int *nrhs,
@@ -87,7 +96,15 @@ struct V2Tile {
   int *col_l, *col_m, *col_ind;
 };
 
+struct V2AsyncSlot {
+  char *h_buf;         /* cudaMallocHost: ypair, hpair, attpair, col_l, col_m, col_ind */
+  char *d_buf;         /* cudaMalloc: same packed layout */
+  cudaEvent_t done;
+  int in_use;
+};
+
 static int v2_method = V2_NONE;
+static int v2_init_method = V2_NONE;
 static char v2_method_name[64] = "";
 static int v2_thread_started = 0;
 static int v2_init_done = 0;
@@ -96,21 +113,33 @@ static char v2_init_what[120] = "";
 static pthread_t v2_init_thread;
 static cudaStream_t v2_stream = NULL;
 static cublasHandle_t v2_blas = NULL;
+static cublasLtHandle_t v2_lt = NULL;
 static cusolverDnHandle_t v2_solver = NULL;
 static int v2_use_magma = 0;
 static magma_queue_t v2_magma_queue = NULL;
 static int *v2_ipiv_host = NULL;
 static cuComplex *v2_host_matrix = NULL;  /* magma_host_*: FP32 matrix in pinned host memory */
-static half_lu::HalfLU v2_hl;          /* own_* only: FP16 matrix and blocked LU workspace */
+static half_lu::HalfLU v2_hl;          /* fp16_lu* / lblock_fp16_int8: FP16 matrix and blocked LU workspace */
+static lblock_lu::LBlockLU v2_lb;      /* l-partitioned 2x2 block LU (lblock_fp16_int8 only) */
+static int v2_lblock_active = 0;       /* 1 when lblock path is active for current matrix */
 static int v2_ready = 0;               /* 1 after a successful begin (replaces the v2_matrix test) */
+static int v2_tile_owned = 1;          /* 0 when v2_tile is NULL or aliased to v2_hl.panel */
+static int v2_async_build = 0;         /* double-buffered pinned async build (fp16_lu / lblock_fp16_int8) */
+static struct V2AsyncSlot v2_slots[2] = {{NULL, NULL, NULL, 0}, {NULL, NULL, NULL, 0}};
+static int v2_async_ntiles = 0;
+static size_t v2_slot_bytes = 0;
+static size_t v2_off_h = 0, v2_off_a = 0, v2_off_cl = 0, v2_off_cm = 0, v2_off_ci = 0;
 
 static int v2_parse_method(const char *name) {
   if (strcmp(name, "cusolver_refined") == 0) return V2_REFINED;
   if (strcmp(name, "cusolver_unrefined") == 0) return V2_UNREFINED;
   if (strcmp(name, "magma_refined") == 0) return V2_MAGMA_REFINED;
   if (strcmp(name, "magma_unrefined") == 0) return V2_MAGMA_UNREFINED;
-  if (strcmp(name, "own_refined") == 0) return V2_OWN_REFINED;
-  if (strcmp(name, "own_unrefined") == 0) return V2_OWN_UNREFINED;
+  if (strcmp(name, "fp16_lu_refined") == 0 || strcmp(name, "own_refined") == 0)
+    return V2_FP16_LU_REFINED;
+  if (strcmp(name, "fp16_lu") == 0 || strcmp(name, "own_unrefined") == 0)
+    return V2_FP16_LU;
+  if (strcmp(name, "lblock_fp16_int8") == 0) return V2_LBLOCK_FP16_INT8;
   if (strcmp(name, "magma_host_refined") == 0) return V2_MAGMA_HOST_REFINED;
   if (strcmp(name, "magma_host_unrefined") == 0) return V2_MAGMA_HOST_UNREFINED;
   return V2_NONE;
@@ -125,19 +154,24 @@ static int v2_is_magma(int method) {
          v2_is_magma_host(method);
 }
 
-static int v2_is_own(int method) {
-  return method == V2_OWN_REFINED || method == V2_OWN_UNREFINED;
+static int v2_is_fp16_solver(int method) {
+  return method == V2_FP16_LU_REFINED || method == V2_FP16_LU ||
+         method == V2_LBLOCK_FP16_INT8;
 }
 
-/* Methods whose tiles share one device pair set and keep their pair data on the host (plan of the earlier GPU version):
- * own_* and magma_host_*. v2_is_own stays the half_lu test. */
+static int v2_is_fp16_unrefined(int method) {
+  return method == V2_FP16_LU || method == V2_LBLOCK_FP16_INT8;
+}
+
+/* Methods whose tiles share one device pair set and keep their pair data on the host (V1 plan):
+ * fp16_lu* / lblock_fp16_int8 and magma_host_*. */
 static int v2_shared_pair_set(int method) {
-  return v2_is_own(method) || v2_is_magma_host(method);
+  return v2_is_fp16_solver(method) || v2_is_magma_host(method);
 }
 
 static int v2_refines(void) {
   return v2_method == V2_REFINED || v2_method == V2_MAGMA_REFINED ||
-         v2_method == V2_OWN_REFINED || v2_method == V2_MAGMA_HOST_REFINED;
+         v2_method == V2_FP16_LU_REFINED || v2_method == V2_MAGMA_HOST_REFINED;
 }
 
 static int v2_n = 0, v2_natoms = 0, v2_nl = 0, v2_ngaunt = 0, v2_maxlocal = 0;
@@ -248,10 +282,72 @@ static int v2_init_gpu(void) {
     snprintf(v2_init_what, sizeof v2_init_what, "init:cublas");
     return 1;
   }
-  if (cusolverDnCreate(&v2_solver) != CUSOLVER_STATUS_SUCCESS ||
-      cusolverDnSetStream(v2_solver, v2_stream) != CUSOLVER_STATUS_SUCCESS) {
-    snprintf(v2_init_what, sizeof v2_init_what, "init:cusolver");
+  if (cublasLtCreate(&v2_lt) != CUBLAS_STATUS_SUCCESS) {
+    snprintf(v2_init_what, sizeof v2_init_what, "init:cublasLt");
     return 1;
+  }
+  /* fp16_lu* / lblock_fp16_int8 use custom recursive panel LU and never call cuSOLVER (-36 MiB VRAM). */
+  if (!v2_is_fp16_solver(v2_init_method)) {
+    if (cusolverDnCreate(&v2_solver) != CUSOLVER_STATUS_SUCCESS ||
+        cusolverDnSetStream(v2_solver, v2_stream) != CUSOLVER_STATUS_SUCCESS) {
+      snprintf(v2_init_what, sizeof v2_init_what, "init:cusolver");
+      return 1;
+    }
+  }
+  /* Warm up FP16 TC (and INT8_TN for lblock_fp16_int8) on the early-start thread
+   * so lazy kernel loads overlap with Python startup instead of lu_s. */
+  if (v2_is_fp16_solver(v2_init_method)) {
+    __half *wbuf = NULL;
+    if (cudaMalloc((void **)&wbuf, (size_t)3 * 64 * 64 * sizeof(__half)) == cudaSuccess) {
+      cudaMemsetAsync(wbuf, 0, (size_t)3 * 64 * 64 * sizeof(__half), v2_stream);
+      const float fm1 = -1.0f, fone = 1.0f;
+      __half *wA = wbuf, *wB = wbuf + 64 * 64, *wC = wbuf + 2 * 64 * 64;
+      cublasSetMathMode(v2_blas, CUBLAS_DEFAULT_MATH);
+      cublasGemmEx(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &fm1,
+                   wA, CUDA_R_16F, 64, wB, CUDA_R_16F, 64, &fone,
+                   wC, CUDA_R_16F, 64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      {
+        cublasLtMatmulDesc_t desc = NULL;
+        cublasLtMatrixLayout_t lay = NULL;
+        cublasOperation_t opN = CUBLAS_OP_N;
+        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+            cublasLtMatrixLayoutCreate(&lay, CUDA_R_16F, 64, 64, 64) == CUBLAS_STATUS_SUCCESS) {
+          cublasLtMatmulAlgo_t algo{};
+          if (cublasLtMatmulAlgoInit(v2_lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F, CUDA_R_16F,
+                                     CUDA_R_16F, CUDA_R_16F, 23, &algo) == CUBLAS_STATUS_SUCCESS) {
+            int t = 23, s = 9, sk = 1;
+            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &t, sizeof(t));
+            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &s, sizeof(s));
+            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
+            cublasLtMatmulHeuristicResult_t chk{};
+            if (cublasLtMatmulAlgoCheck(v2_lt, desc, lay, lay, lay, lay, &algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize == 0) {
+              cublasLtMatmul(v2_lt, desc, &fm1, wA, lay, wB, lay, &fone, wC, lay, wC, lay,
+                             &algo, NULL, 0, v2_stream);
+            }
+          }
+        }
+        if (lay) cublasLtMatrixLayoutDestroy(lay);
+        if (desc) cublasLtMatmulDescDestroy(desc);
+      }
+      if (v2_init_method == V2_LBLOCK_FP16_INT8 && lblock_lu::env_tau() > 0.0) {
+        int32_t *wacc = NULL;
+        if (cudaMalloc((void **)&wacc, (size_t)64 * 64 * sizeof(int32_t)) == cudaSuccess) {
+          bool hc = false; int cm = 0, cn = 0; cublasLtMatmulAlgo_t calgo{};
+          lblock_lu::run_int8_tn_gemm(v2_lt, v2_blas, v2_stream, 64, 64, 64,
+                                      reinterpret_cast<const int8_t *>(wA),
+                                      reinterpret_cast<const int8_t *>(wB),
+                                      wacc, hc, cm, cn, calgo);
+          cudaStreamSynchronize(v2_stream);
+          cudaFree(wacc);
+        }
+      }
+      cudaStreamSynchronize(v2_stream);
+      cudaFree(wbuf);
+    }
+    cudaGetLastError();
   }
   if (v2_use_magma) {
     if (magma_init() != MAGMA_SUCCESS) {
@@ -282,6 +378,7 @@ __attribute__((constructor)) static void msspec_v2_gpu_constructor(void) {
   const int method = v2_parse_method(setting);
   if (method == V2_NONE) return;
   if (v2_env_is("MSSPEC_V2_EARLY_START", "0")) return;
+  v2_init_method = method;
   v2_use_magma = v2_is_magma(method);
   if (pthread_create(&v2_init_thread, NULL, v2_init_main, NULL) == 0)
     v2_thread_started = 1;
@@ -290,12 +387,28 @@ __attribute__((constructor)) static void msspec_v2_gpu_constructor(void) {
 static void v2_release(void) {
   int t;
   v2_ready = 0;
+  v2_async_build = 0;
+  for (int s = 0; s < 2; ++s) {
+    if (v2_slots[s].done) cudaEventDestroy(v2_slots[s].done);
+    if (v2_slots[s].h_buf) cudaFreeHost(v2_slots[s].h_buf);
+    if (v2_slots[s].d_buf) cudaFree(v2_slots[s].d_buf);
+    v2_slots[s].done = NULL;
+    v2_slots[s].h_buf = NULL;
+    v2_slots[s].d_buf = NULL;
+    v2_slots[s].in_use = 0;
+  }
+  v2_slot_bytes = 0;
+  v2_async_ntiles = 0;
+  if (v2_tile && v2_tile_owned) cudaFree(v2_tile);
+  v2_tile = NULL;
+  v2_tile_owned = 1;
   half_lu::release(v2_hl);
+  lblock_lu::release(v2_lb);
+  v2_lblock_active = 0;
   if (v2_host_matrix) cudaFreeHost(v2_host_matrix);
   v2_host_matrix = NULL;
   if (v2_matrix) cudaFree(v2_matrix);
   if (v2_work) cudaFree(v2_work);
-  if (v2_tile) cudaFree(v2_tile);
   if (v2_ipiv) cudaFree(v2_ipiv);
   if (v2_info) cudaFree(v2_info);
   free(v2_ipiv_host);
@@ -316,13 +429,13 @@ static void v2_release(void) {
       free(v2_tiles[t].hh);
       free(v2_tiles[t].ha);
     } else {
-      cudaFree(v2_tiles[t].ypair);
-      cudaFree(v2_tiles[t].hpair);
-      cudaFree(v2_tiles[t].attpair);
+      if (v2_tiles[t].ypair) cudaFree(v2_tiles[t].ypair);
+      if (v2_tiles[t].hpair) cudaFree(v2_tiles[t].hpair);
+      if (v2_tiles[t].attpair) cudaFree(v2_tiles[t].attpair);
     }
-    cudaFree(v2_tiles[t].col_l);
-    cudaFree(v2_tiles[t].col_m);
-    cudaFree(v2_tiles[t].col_ind);
+    if (v2_tiles[t].col_l) cudaFree(v2_tiles[t].col_l);
+    if (v2_tiles[t].col_m) cudaFree(v2_tiles[t].col_m);
+    if (v2_tiles[t].col_ind) cudaFree(v2_tiles[t].col_ind);
   }
   v2_matrix = NULL; v2_work = NULL; v2_tile = NULL;
   v2_ipiv = NULL; v2_info = NULL; v2_ipiv_host = NULL;
@@ -331,24 +444,17 @@ static void v2_release(void) {
   v2_ntiles = 0;
 }
 
-/* Assemble columns col0 .. col0+ncols-1 of the matrix into out (leading
- * dimension n). Same formula as the CPU branch of INV_MAT_MS, in FP32, as in
- * earlier GPU version, ped_assembly.cu:assemble_atom_columns. */
-__global__ void v2_assemble_kernel(
-    int n, int ncols, int col0, int absorber, int nl, int ngaunt, int maxlocal,
-    const int *row_atom, const int *row_l, const int *row_m,
-    const int *row_gntcol, const cuComplex *row_tlk,
-    const int *col_l, const int *col_m, const int *col_ind,
-    const cuComplex *ypair, const cuComplex *hpair,
-    const cuComplex *attpair, const float *gnt, cuComplex *out) {
-  const size_t element = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (element >= (size_t)n * (size_t)ncols) return;
-  const int row = (int)(element % (size_t)n);
-  const int column = (int)(element / (size_t)n);
+/* Shared per-element scattering matrix formula (exact match to CPU INV_MAT_MS in FP32). */
+__device__ __forceinline__ cuComplex v2_assemble_elem(
+    int row, int column, int col0, int absorber, int nl, int ngaunt, int maxlocal,
+    const int *__restrict__ row_atom, const int *__restrict__ row_l, const int *__restrict__ row_m,
+    const int *__restrict__ row_gntcol, const cuComplex *__restrict__ row_tlk,
+    const int *__restrict__ col_l, const int *__restrict__ col_m, const int *__restrict__ col_ind,
+    const cuComplex *__restrict__ ypair, const cuComplex *__restrict__ hpair,
+    const cuComplex *__restrict__ attpair, const float *__restrict__ gnt) {
   const int atom = row_atom[row];
   if (atom == absorber) {
-    out[element] = make_cuComplex(row == col0 + column ? 1.0f : 0.0f, 0.0f);
-    return;
+    return make_cuComplex(row == col0 + column ? 1.0f : 0.0f, 0.0f);
   }
   const int lcol = col_l[column];
   const int mcol = col_m[column];
@@ -377,13 +483,14 @@ __global__ void v2_assemble_kernel(
     const float product_imag = h.x * y.y + h.y * y.x;
     float phase_real = product_real;
     float phase_imag = product_imag;
-    if (l % 4 == 1) {
+    const int lmod = l & 3;
+    if (lmod == 1) {
       phase_real = -product_imag;
       phase_imag = product_real;
-    } else if (l % 4 == 2) {
+    } else if (lmod == 2) {
       phase_real = -product_real;
       phase_imag = -product_imag;
-    } else if (l % 4 == 3) {
+    } else if (lmod == 3) {
       phase_real = product_imag;
       phase_imag = -product_real;
     }
@@ -397,10 +504,49 @@ __global__ void v2_assemble_kernel(
   float result_real = -(tlk.x * scattering_real - tlk.y * scattering_imag);
   float result_imag = -(tlk.x * scattering_imag + tlk.y * scattering_real);
   if (row == col0 + column) result_real += 1.0f;
-  out[element] = make_cuComplex(result_real, result_imag);
+  return make_cuComplex(result_real, result_imag);
 }
 
-/* r -= A_tile x_tile in FP64 (subtract_operator_tile of the earlier GPU version). row_norms collects
+/* Assemble columns col0 .. col0+ncols-1 of the matrix into out (leading
+ * dimension n). Same formula as the CPU branch of INV_MAT_MS, in FP32, as in
+ * V1 ped_assembly.cu:assemble_atom_columns. */
+__global__ void v2_assemble_kernel(
+    int n, int ncols, int col0, int absorber, int nl, int ngaunt, int maxlocal,
+    const int *row_atom, const int *row_l, const int *row_m,
+    const int *row_gntcol, const cuComplex *row_tlk,
+    const int *col_l, const int *col_m, const int *col_ind,
+    const cuComplex *ypair, const cuComplex *hpair,
+    const cuComplex *attpair, const float *gnt, cuComplex *out) {
+  const size_t element = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (element >= (size_t)n * (size_t)ncols) return;
+  const int row = (int)(element % (size_t)n);
+  const int column = (int)(element / (size_t)n);
+  out[element] = v2_assemble_elem(
+      row, column, col0, absorber, nl, ngaunt, maxlocal,
+      row_atom, row_l, row_m, row_gntcol, row_tlk,
+      col_l, col_m, col_ind, ypair, hpair, attpair, gnt);
+}
+
+/* Tier 1D: 2D-grid direct-FP16 assembly straight into half_lu.A (no v2_tile, no upload_tile, no 64-bit div). */
+__global__ void v2_assemble_kernel_fp16(
+    int n, int col0, int absorber, int nl, int ngaunt, int maxlocal,
+    const int *__restrict__ row_atom, const int *__restrict__ row_l, const int *__restrict__ row_m,
+    const int *__restrict__ row_gntcol, const cuComplex *__restrict__ row_tlk,
+    const int *__restrict__ col_l, const int *__restrict__ col_m, const int *__restrict__ col_ind,
+    const cuComplex *__restrict__ ypair, const cuComplex *__restrict__ hpair,
+    const cuComplex *__restrict__ attpair, const float *__restrict__ gnt,
+    __half2 *__restrict__ A_fp16) {
+  const int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= n) return;
+  const int column = (int)blockIdx.y;
+  const cuComplex v = v2_assemble_elem(
+      row, column, col0, absorber, nl, ngaunt, maxlocal,
+      row_atom, row_l, row_m, row_gntcol, row_tlk,
+      col_l, col_m, col_ind, ypair, hpair, attpair, gnt);
+  A_fp16[(size_t)row + (size_t)(col0 + column) * (size_t)n] = __floats2half2_rn(v.x, v.y);
+}
+
+/* r -= A_tile x_tile in FP64 (V1 subtract_operator_tile). row_norms collects
  * the FP32 tile row sums |re|+|im| (the matrix norm used by the stop test). */
 __global__ void v2_residual_kernel(int n, int nrhs, int col0, int ncols,
                                    const cuComplex *tile,
@@ -427,7 +573,7 @@ __global__ void v2_residual_kernel(int n, int nrhs, int col0, int ncols,
  * the device; MAGMA takes host pivots and host info, and its legacy routines
  * wait for the device before they return (cudaDeviceSynchronize below). */
 static void v2_factor(int N) {
-  if (v2_is_own(v2_method)) {
+  if (v2_is_fp16_solver(v2_method)) {
     if (!half_lu::factor(v2_hl)) v2_fail_half("half_lu_factor", N);
     return;
   }
@@ -464,7 +610,7 @@ static void v2_factor(int N) {
  * pass is 0 for the first solve and 1 for a refinement correction; it only
  * names the failure. */
 static void v2_solve32(int N, int R, cuComplex *rhs, int pass) {
-  if (v2_is_own(v2_method)) {
+  if (v2_is_fp16_solver(v2_method)) {
     if (!half_lu::solve(v2_hl, rhs, R))
       v2_fail_half(pass ? "half_lu_solve_correction" : "half_lu_solve", N);
     return;
@@ -514,7 +660,7 @@ extern "C" void msspec_v2_gpu_begin_(
   v2_cpu_build = 0;
   if (v2_cpu_build_requested && v2_refines())
     v2_fail("cpu_build_refined_unsupported", *n);
-  if (v2_cpu_build_requested && !v2_is_own(v2_method))
+  if (v2_cpu_build_requested && !v2_is_fp16_solver(v2_method))
     v2_fail("cpu_build_own_only", *n);
 
   double t0 = v2_now();
@@ -522,6 +668,7 @@ extern "C" void msspec_v2_gpu_begin_(
     pthread_join(v2_init_thread, NULL);
     v2_init_done = 1;
   } else if (!v2_init_done) {
+    v2_init_method = v2_method;
     v2_init_status = v2_init_gpu();
     v2_init_done = 1;
   }
@@ -544,20 +691,46 @@ extern "C" void msspec_v2_gpu_begin_(
       v2_maxlocal <= 0)
     v2_fail("bad_dimensions", v2_n);
 
+  const double lblock_tau = (v2_method == V2_LBLOCK_FP16_INT8 && !v2_cpu_build_requested)
+                                ? lblock_lu::env_tau() : 0.0;
+  v2_async_build = (v2_is_fp16_unrefined(v2_method) && !v2_cpu_build_requested);
+
+  if (!v2_is_fp16_solver(v2_method) && v2_solver == NULL) {
+    if (cusolverDnCreate(&v2_solver) != CUSOLVER_STATUS_SUCCESS ||
+        cusolverDnSetStream(v2_solver, v2_stream) != CUSOLVER_STATUS_SUCCESS)
+      v2_fail("init:cusolver_lazy", v2_n);
+  }
+
   t0 = v2_now();
-  if (v2_is_own(v2_method)) {
+  v2_lblock_active = 0;
+  if (lblock_tau > 0.0) {
+    bool lb_act = false;
+    if (!lblock_lu::init(v2_lb, v2_n, v2_maxlocal, lblock_tau,
+                         row_atom, row_l, row_m, row_gntcol, row_tlk,
+                         v2_stream, v2_blas, v2_lt, lb_act))
+      v2_fail("lblock_lu_init", v2_n);
+    if (lb_act) {
+      v2_lblock_active = 1;
+      v2_budget_req("lblock_S_LL_fp16", 4ULL * (size_t)v2_lb.n_L * (size_t)v2_lb.n_L);
+      v2_budget_req("lblock_A_LH_fp16", 4ULL * (size_t)v2_lb.n_L * (size_t)v2_lb.n_H);
+      v2_budget_req("lblock_A_HL_i8", (size_t)v2_lb.K_pad * (size_t)v2_lb.n_L_pad);
+      v2_budget("lblock_init", 0);
+    }
+  }
+  if (v2_lblock_active) {
+    /* half_lu workspace is deferred until after compute_schur frees A_LH_h16 */
+  } else if (v2_is_fp16_solver(v2_method)) {
     /* FP16 matrix (4 n^2 bytes) and blocked LU workspace; no FP32 n x n matrix */
-    if (!half_lu::alloc(v2_hl, v2_n, v2_stream, v2_solver, v2_blas))
+    if (!half_lu::alloc(v2_hl, v2_n, v2_stream, v2_blas, v2_lt))
       v2_fail("half_lu_alloc", v2_n);
     {
       const size_t N = (size_t)v2_n;
       v2_budget_req("half_lu_A_fp16", 4 * N * N);
       v2_budget_req("half_lu_panel", 8 * N * (size_t)v2_hl.nb);
       v2_budget_req("half_lu_wu", 8 * (size_t)v2_hl.nb * (size_t)v2_hl.tc);
-      v2_budget_req("half_lu_wc", 8 * N * (size_t)v2_hl.tc);
+      v2_budget_req("half_lu_l11_inplace", 8 * (size_t)v2_hl.nb * (size_t)v2_hl.nb);
       v2_budget_req("half_lu_bbig", 4 * (size_t)v2_hl.nb * (size_t)v2_hl.tc);
       v2_budget_req("half_lu_piv_ppiv_info", 4 * N + 4 * (size_t)v2_hl.nb + 4);
-      v2_budget_req("half_lu_cwork", 8 * (size_t)(v2_hl.lwork > 1 ? v2_hl.lwork : 1));
       v2_budget("half_lu_all", 0);
     }
   } else if (v2_is_magma_host(v2_method)) {
@@ -588,12 +761,51 @@ extern "C" void msspec_v2_gpu_begin_(
                         (size_t)(lwork > 0 ? lwork : 1) * sizeof(cuComplex)),
              "cudaMalloc_work");
   }
-  V2_CHECK(cudaMalloc((void **)&v2_tile,
-                      (size_t)v2_n * (size_t)v2_maxlocal * sizeof(cuComplex)),
-           "cudaMalloc_tile");
-  v2_budget("tile_v2_tile", (size_t)v2_n * (size_t)v2_maxlocal * sizeof(cuComplex));
-  if (v2_shared_pair_set(v2_method)) {
-    /* own_*, magma_host_*: the pair arrays of one column are the same size for every column (ypair_count, hpair_count, natoms of the earlier GPU version) */
+  if (v2_lblock_active) {
+    v2_tile = NULL;
+    v2_tile_owned = 0;
+  } else if (v2_is_fp16_solver(v2_method)) {
+    if (!v2_refines() && !v2_cpu_build_requested) {
+      v2_tile = NULL;
+      v2_tile_owned = 0;
+    } else if (v2_maxlocal <= v2_hl.nb) {
+      /* Alias v2_tile to v2_hl.panel: disjoint in time from half_lu::factor/solve */
+      v2_tile = v2_hl.panel;
+      v2_tile_owned = 0;
+    } else {
+      V2_CHECK(cudaMalloc((void **)&v2_tile,
+                          (size_t)v2_n * (size_t)v2_maxlocal * sizeof(cuComplex)),
+               "cudaMalloc_tile");
+      v2_tile_owned = 1;
+      v2_budget("tile_v2_tile", (size_t)v2_n * (size_t)v2_maxlocal * sizeof(cuComplex));
+    }
+  } else {
+    V2_CHECK(cudaMalloc((void **)&v2_tile,
+                        (size_t)v2_n * (size_t)v2_maxlocal * sizeof(cuComplex)),
+             "cudaMalloc_tile");
+    v2_tile_owned = 1;
+    v2_budget("tile_v2_tile", (size_t)v2_n * (size_t)v2_maxlocal * sizeof(cuComplex));
+  }
+  if (v2_async_build) {
+    /* Tier 1D: 2 pinned host + 2 device slots for overlapped async pair upload + assembly */
+    v2_ny = (size_t)(2 * v2_nl + 1) * (size_t)(4 * v2_nl + 1) * (size_t)v2_natoms;
+    v2_nh = (size_t)(2 * v2_nl + 1) * (size_t)v2_natoms;
+    v2_na = (size_t)v2_natoms;
+    v2_off_h = v2_ny * sizeof(cuComplex);
+    v2_off_a = (v2_ny + v2_nh) * sizeof(cuComplex);
+    v2_off_cl = (v2_ny + v2_nh + v2_na) * sizeof(cuComplex);
+    v2_off_cm = v2_off_cl + (size_t)v2_maxlocal * sizeof(int);
+    v2_off_ci = v2_off_cm + (size_t)v2_maxlocal * sizeof(int);
+    v2_slot_bytes = v2_off_ci + (size_t)v2_maxlocal * sizeof(int);
+    for (int s = 0; s < 2; ++s) {
+      V2_CHECK(cudaMallocHost((void **)&v2_slots[s].h_buf, v2_slot_bytes), "cudaMallocHost_slot");
+      V2_CHECK(cudaMalloc((void **)&v2_slots[s].d_buf, v2_slot_bytes), "cudaMalloc_slot");
+      V2_CHECK(cudaEventCreateWithFlags(&v2_slots[s].done, cudaEventDisableTiming), "cudaEventCreate_slot");
+      v2_slots[s].in_use = 0;
+    }
+    v2_budget("own_async_slots", 2 * v2_slot_bytes);
+  } else if (v2_shared_pair_set(v2_method)) {
+    /* own_*, magma_host_*: the pair arrays of one column are the same size for every column (V1 ypair_count, hpair_count, natoms) */
     v2_ny = (size_t)(2 * v2_nl + 1) * (size_t)(4 * v2_nl + 1) * (size_t)v2_natoms;
     v2_nh = (size_t)(2 * v2_nl + 1) * (size_t)v2_natoms;
     v2_na = (size_t)v2_natoms;
@@ -606,34 +818,36 @@ extern "C" void msspec_v2_gpu_begin_(
     v2_budget("own_pair_set", (v2_ny + v2_nh + v2_na) * sizeof(cuComplex));
   }
 
-  V2_CHECK(cudaMalloc((void **)&v2_row_atom, (size_t)v2_n * sizeof(int)),
-           "cudaMalloc_row_atom");
-  V2_CHECK(cudaMalloc((void **)&v2_row_l, (size_t)v2_n * sizeof(int)),
-           "cudaMalloc_row_l");
-  V2_CHECK(cudaMalloc((void **)&v2_row_m, (size_t)v2_n * sizeof(int)),
-           "cudaMalloc_row_m");
-  V2_CHECK(cudaMalloc((void **)&v2_row_gntcol, (size_t)v2_n * sizeof(int)),
-           "cudaMalloc_row_gntcol");
-  V2_CHECK(cudaMemcpy(v2_row_atom, row_atom, (size_t)v2_n * sizeof(int),
-                      cudaMemcpyHostToDevice), "memcpy_row_atom");
-  V2_CHECK(cudaMemcpy(v2_row_l, row_l, (size_t)v2_n * sizeof(int),
-                      cudaMemcpyHostToDevice), "memcpy_row_l");
-  V2_CHECK(cudaMemcpy(v2_row_m, row_m, (size_t)v2_n * sizeof(int),
-                      cudaMemcpyHostToDevice), "memcpy_row_m");
-  V2_CHECK(cudaMemcpy(v2_row_gntcol, row_gntcol,
-                      (size_t)v2_n * sizeof(int), cudaMemcpyHostToDevice),
-           "memcpy_row_gntcol");
+  if (!v2_lblock_active) {
+    V2_CHECK(cudaMalloc((void **)&v2_row_atom, (size_t)v2_n * sizeof(int)),
+             "cudaMalloc_row_atom");
+    V2_CHECK(cudaMalloc((void **)&v2_row_l, (size_t)v2_n * sizeof(int)),
+             "cudaMalloc_row_l");
+    V2_CHECK(cudaMalloc((void **)&v2_row_m, (size_t)v2_n * sizeof(int)),
+             "cudaMalloc_row_m");
+    V2_CHECK(cudaMalloc((void **)&v2_row_gntcol, (size_t)v2_n * sizeof(int)),
+             "cudaMalloc_row_gntcol");
+    V2_CHECK(cudaMemcpy(v2_row_atom, row_atom, (size_t)v2_n * sizeof(int),
+                        cudaMemcpyHostToDevice), "memcpy_row_atom");
+    V2_CHECK(cudaMemcpy(v2_row_l, row_l, (size_t)v2_n * sizeof(int),
+                        cudaMemcpyHostToDevice), "memcpy_row_l");
+    V2_CHECK(cudaMemcpy(v2_row_m, row_m, (size_t)v2_n * sizeof(int),
+                        cudaMemcpyHostToDevice), "memcpy_row_m");
+    V2_CHECK(cudaMemcpy(v2_row_gntcol, row_gntcol,
+                        (size_t)v2_n * sizeof(int), cudaMemcpyHostToDevice),
+             "memcpy_row_gntcol");
 
-  cuComplex *host_tlk = (cuComplex *)malloc((size_t)v2_n * sizeof(cuComplex));
-  if (host_tlk == NULL) v2_fail("malloc_row_tlk", v2_n);
-  for (int i = 0; i < v2_n; ++i)
-    host_tlk[i] = make_cuComplex((float)row_tlk[i].x, (float)row_tlk[i].y);
-  V2_CHECK(cudaMalloc((void **)&v2_row_tlk,
-                      (size_t)v2_n * sizeof(cuComplex)), "cudaMalloc_row_tlk");
-  V2_CHECK(cudaMemcpy(v2_row_tlk, host_tlk,
-                      (size_t)v2_n * sizeof(cuComplex),
-                      cudaMemcpyHostToDevice), "memcpy_row_tlk");
-  free(host_tlk);
+    cuComplex *host_tlk = (cuComplex *)malloc((size_t)v2_n * sizeof(cuComplex));
+    if (host_tlk == NULL) v2_fail("malloc_row_tlk", v2_n);
+    for (int i = 0; i < v2_n; ++i)
+      host_tlk[i] = make_cuComplex((float)row_tlk[i].x, (float)row_tlk[i].y);
+    V2_CHECK(cudaMalloc((void **)&v2_row_tlk,
+                        (size_t)v2_n * sizeof(cuComplex)), "cudaMalloc_row_tlk");
+    V2_CHECK(cudaMemcpy(v2_row_tlk, host_tlk,
+                        (size_t)v2_n * sizeof(cuComplex),
+                        cudaMemcpyHostToDevice), "memcpy_row_tlk");
+    free(host_tlk);
+  }
 
   const size_t gnt_count = (size_t)(v2_ngaunt + 1) * (size_t)v2_maxlocal *
                            (size_t)v2_maxlocal;
@@ -674,7 +888,57 @@ extern "C" void msspec_v2_gpu_column_(
   const size_t nh = l_count * (size_t)v2_natoms;
   const size_t na = (size_t)v2_natoms;
 
-  /* Pair data: FP64 from Fortran, converted to FP32 on the host (as in the earlier GPU version), then uploaded once. */
+  /* Fast path (fp16_lu / own_unrefined / lblock_fp16_int8): double-buffered pinned async upload +
+   * direct 2D assembly kernel. Zero malloc/cudaMalloc, zero per-atom cudaMemGetInfo, zero per-atom sync. */
+  if (v2_async_build) {
+    const int s = v2_async_ntiles & 1;
+    struct V2AsyncSlot *slot = &v2_slots[s];
+    if (slot->in_use)
+      V2_CHECK(cudaEventSynchronize(slot->done), "async_slot_sync");
+    cuComplex *hy = (cuComplex *)slot->h_buf;
+    cuComplex *hh = (cuComplex *)(slot->h_buf + v2_off_h);
+    cuComplex *ha = (cuComplex *)(slot->h_buf + v2_off_a);
+    int *hcl = (int *)(slot->h_buf + v2_off_cl);
+    int *hcm = (int *)(slot->h_buf + v2_off_cm);
+    int *hci = (int *)(slot->h_buf + v2_off_ci);
+    for (size_t i = 0; i < ny; ++i)
+      hy[i] = make_cuComplex((float)ypair[i].x, (float)ypair[i].y);
+    for (size_t i = 0; i < nh; ++i)
+      hh[i] = make_cuComplex((float)hpair[i].x, (float)hpair[i].y);
+    for (size_t i = 0; i < na; ++i)
+      ha[i] = make_cuComplex((float)attpair[i], 0.0f);
+    memcpy(hcl, col_l, (size_t)nc * sizeof(int));
+    memcpy(hcm, col_m, (size_t)nc * sizeof(int));
+    memcpy(hci, col_ind, (size_t)nc * sizeof(int));
+    V2_CHECK(cudaMemcpyAsync(slot->d_buf, slot->h_buf, v2_slot_bytes,
+                             cudaMemcpyHostToDevice, v2_stream), "async_slot_h2d");
+    const cuComplex *dy = (const cuComplex *)slot->d_buf;
+    const cuComplex *dh = (const cuComplex *)(slot->d_buf + v2_off_h);
+    const cuComplex *da = (const cuComplex *)(slot->d_buf + v2_off_a);
+    const int *dcl = (const int *)(slot->d_buf + v2_off_cl);
+    const int *dcm = (const int *)(slot->d_buf + v2_off_cm);
+    const int *dci = (const int *)(slot->d_buf + v2_off_ci);
+    if (v2_lblock_active) {
+      if (!lblock_lu::assemble_atom_columns(
+              v2_lb, s, col0, nc, *absorber, v2_nl, v2_ngaunt, v2_maxlocal,
+              col_l, col_m, col_ind, dy, dh, da, v2_gnt))
+        v2_fail_half("lblock_assemble_async", v2_n);
+    } else {
+      const dim3 grid((unsigned int)((v2_n + 255) / 256), (unsigned int)nc);
+      v2_assemble_kernel_fp16<<<grid, 256, 0, v2_stream>>>(
+          v2_n, col0, *absorber, v2_nl, v2_ngaunt, v2_maxlocal,
+          v2_row_atom, v2_row_l, v2_row_m, v2_row_gntcol, v2_row_tlk,
+          dcl, dcm, dci, dy, dh, da, v2_gnt, v2_hl.A);
+    }
+    V2_CHECK(cudaGetLastError(), "assemble_kernel_async");
+    V2_CHECK(cudaEventRecord(slot->done, v2_stream), "async_slot_event");
+    slot->in_use = 1;
+    v2_async_ntiles += 1;
+    v2_build_s += v2_now() - t0;
+    return;
+  }
+
+  /* Pair data: FP64 from Fortran, converted to FP32 on the host (as V1), then uploaded once. */
   cuComplex *host_y = (cuComplex *)malloc(ny * sizeof(cuComplex));
   cuComplex *host_h = (cuComplex *)malloc(nh * sizeof(cuComplex));
   cuComplex *host_a = (cuComplex *)malloc(na * sizeof(cuComplex));
@@ -704,7 +968,7 @@ extern "C" void msspec_v2_gpu_column_(
   tile->hh = NULL;
   tile->ha = NULL;
   if (own_pairs) {
-    /* own_*: one device pair set for all tiles (plan of the earlier GPU version). This tile's FP32 pair data stays on the
+    /* own_*: one device pair set for all tiles (V1 plan). This tile's FP32 pair data stays on the
      * host (tile->hy/hh/ha) and is uploaded again per tile in the refinement residual. */
     tile->ypair = v2_ypair;
     tile->hpair = v2_hpair;
@@ -748,41 +1012,49 @@ extern "C" void msspec_v2_gpu_column_(
   V2_CHECK(cudaMemcpy(tile->col_ind, col_ind, (size_t)nc * sizeof(int),
                       cudaMemcpyHostToDevice), "memcpy_col_ind");
   v2_ntiles += 1;
-  v2_budget("column_tile", own_pairs ? 3 * (size_t)nc * sizeof(int)
-                                     : (ny + nh + na) * sizeof(cuComplex));
+  const int fp16_solver = v2_is_fp16_solver(v2_method);
+  if (!fp16_solver) {
+    v2_budget("column_tile", own_pairs ? 3 * (size_t)nc * sizeof(int)
+                                       : (ny + nh + na) * sizeof(cuComplex));
+  }
 
   const size_t count = (size_t)v2_n * (size_t)nc;
   const int blocks = (int)((count + 255) / 256);
-  const int own = v2_is_own(v2_method);
   const int host_lu = v2_is_magma_host(v2_method);
-  /* own_*: assemble this block in FP32 in v2_tile, then store it in FP16 (stage tile -> half matrix, as in the earlier GPU version).
-   * magma_host_*: assemble in v2_tile, then copy it to the pinned host matrix (FP32). */
-  cuComplex *out = (own || host_lu) ? v2_tile : v2_matrix + (size_t)col0 * (size_t)v2_n;
-  v2_assemble_kernel<<<blocks, 256, 0, v2_stream>>>(
-      v2_n, nc, col0, *absorber, v2_nl, v2_ngaunt, v2_maxlocal,
-      v2_row_atom, v2_row_l, v2_row_m, v2_row_gntcol, v2_row_tlk,
-      tile->col_l, tile->col_m, tile->col_ind,
-      tile->ypair, tile->hpair, tile->attpair, v2_gnt, out);
-  V2_CHECK(cudaGetLastError(), "assemble_kernel");
-  if (own) {
-    half_lu::upload_tile(v2_hl, v2_tile, col0, nc);
-    V2_CHECK(cudaGetLastError(), "upload_tile");
-  }
-  if (host_lu) {
-    V2_CHECK(cudaMemcpyAsync(v2_host_matrix + (size_t)col0 * (size_t)v2_n, v2_tile,
-                             count * sizeof(cuComplex), cudaMemcpyDeviceToHost,
-                             v2_stream), "download_tile");
+  if (fp16_solver) {
+    /* fp16_lu_refined / own_refined: assemble directly into FP16 v2_hl.A (retaining tile->hy/hh/ha for residual). */
+    const dim3 grid((unsigned int)((v2_n + 255) / 256), (unsigned int)nc);
+    v2_assemble_kernel_fp16<<<grid, 256, 0, v2_stream>>>(
+        v2_n, col0, *absorber, v2_nl, v2_ngaunt, v2_maxlocal,
+        v2_row_atom, v2_row_l, v2_row_m, v2_row_gntcol, v2_row_tlk,
+        tile->col_l, tile->col_m, tile->col_ind,
+        tile->ypair, tile->hpair, tile->attpair, v2_gnt, v2_hl.A);
+    V2_CHECK(cudaGetLastError(), "assemble_kernel_fp16");
+  } else {
+    /* magma_host_*: assemble in v2_tile, then copy to pinned host matrix; cusolver/magma: into v2_matrix. */
+    cuComplex *out = host_lu ? v2_tile : v2_matrix + (size_t)col0 * (size_t)v2_n;
+    v2_assemble_kernel<<<blocks, 256, 0, v2_stream>>>(
+        v2_n, nc, col0, *absorber, v2_nl, v2_ngaunt, v2_maxlocal,
+        v2_row_atom, v2_row_l, v2_row_m, v2_row_gntcol, v2_row_tlk,
+        tile->col_l, tile->col_m, tile->col_ind,
+        tile->ypair, tile->hpair, tile->attpair, v2_gnt, out);
+    V2_CHECK(cudaGetLastError(), "assemble_kernel");
+    if (host_lu) {
+      V2_CHECK(cudaMemcpyAsync(v2_host_matrix + (size_t)col0 * (size_t)v2_n, v2_tile,
+                               count * sizeof(cuComplex), cudaMemcpyDeviceToHost,
+                               v2_stream), "download_tile");
+    }
   }
   V2_CHECK(cudaStreamSynchronize(v2_stream), "assemble_sync");
   v2_build_s += v2_now() - t0;
 }
 
-/* CPU build (MSSPEC_V2_GPU_BUILD=0, own_unrefined only). The host has built MS in FP64 (column-major
+/* CPU build (MSSPEC_V2_GPU_BUILD=0, unrefined fp16_lu/own_unrefined only). The host has built MS in FP64 (column-major
  * n x n, leading dimension n) and calls this once after begin. Blocks of maxlocal columns are converted
- * to FP32 on the host, copied to v2_tile, and stored in FP16 by half_lu::upload_tile (stage tile of the earlier GPU version). */
+ * to FP32 on the host, copied to v2_tile, and stored in FP16 by half_lu::upload_tile (V1 stage tile). */
 extern "C" void msspec_v2_gpu_upload_(int *n, const cuDoubleComplex *sm) {
   const int N = *n;
-  if (!v2_cpu_build_requested || !v2_ready || N != v2_n || !v2_is_own(v2_method) || v2_cpu_build)
+  if (!v2_cpu_build_requested || !v2_ready || N != v2_n || !v2_is_fp16_solver(v2_method) || v2_cpu_build)
     v2_fail("upload_before_begin", N);
   cuComplex *host32 = (cuComplex *)malloc((size_t)N * (size_t)v2_maxlocal * sizeof(cuComplex));
   if (host32 == NULL) v2_fail("malloc_upload", N);
@@ -808,7 +1080,7 @@ extern "C" void msspec_v2_gpu_upload_(int *n, const cuDoubleComplex *sm) {
 }
 
 /* Residual r = b - A x in FP64 over all tiles, regenerated on the device.
- * Returns eta = max|r| / (max_row sum|A| * max|x| + max|b|), the stop test of the earlier GPU version. */
+ * Returns eta = max|r| / (max_row sum|A| * max|x| + max|b|), the V1 stop test. */
 static double v2_residual_eta(int n, int nrhs, const cuDoubleComplex *b_dev,
                               cuDoubleComplex *x_host, cuDoubleComplex *x_dev,
                               cuDoubleComplex *r_dev, double *rn_dev,
@@ -878,9 +1150,114 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
     v2_fail("bad_solve_arguments", N);
   if (v2_cpu_build_requested != v2_cpu_build)
     v2_fail("build_mode_mismatch", N);
+  if (v2_async_build) {
+    /* Wait for final async assembly tiles before starting lu_s timer for honest attribution. */
+    const double t_tail0 = v2_now();
+    V2_CHECK(cudaStreamSynchronize(v2_stream), "build_tail_sync");
+    v2_build_s += v2_now() - t_tail0;
+  }
   const size_t count = (size_t)N * (size_t)R;
   const size_t count_bytes = count * sizeof(cuComplex);
   v2_budget("solve_start", 0);
+
+  if (v2_lblock_active) {
+    const double t_lu0 = v2_now();
+    const int n_L = v2_lb.n_L;
+    const int n_H = v2_lb.n_H;
+    const size_t cnt_L = (size_t)n_L * (size_t)R;
+    const size_t cnt_H = (size_t)n_H * (size_t)R;
+
+    cuComplex *host_XL = (cuComplex *)malloc(cnt_L * sizeof(cuComplex));
+    cuComplex *host_XH = (cuComplex *)malloc(cnt_H * sizeof(cuComplex));
+    if (host_XL == NULL || host_XH == NULL) v2_fail("malloc_lblock_rhs", N);
+    for (int r = 0; r < R; ++r) {
+      const cuDoubleComplex *br = b + (size_t)r * (size_t)N;
+      cuComplex *bl = host_XL + (size_t)r * (size_t)n_L;
+      for (int i = 0; i < n_L; ++i) {
+        const cuDoubleComplex v = br[v2_lb.perm_L[i]];
+        bl[i] = make_cuComplex((float)v.x, (float)v.y);
+      }
+    }
+
+    cuComplex *dev_XL = NULL, *dev_XH = NULL;
+    V2_CHECK(cudaMalloc((void **)&dev_XL, cnt_L * sizeof(cuComplex)), "cudaMalloc_lblock_xl");
+    V2_CHECK(cudaMemcpyAsync(dev_XL, host_XL, cnt_L * sizeof(cuComplex),
+                             cudaMemcpyHostToDevice, v2_stream), "memcpy_lblock_bl");
+
+    const double t_sch0 = v2_now();
+    size_t schur_free = 0, schur_total = 0;
+    if (!lblock_lu::compute_schur(v2_lb, &schur_free, &schur_total))
+      v2_fail_half("lblock_compute_schur", N);
+    const double schur_s = v2_now() - t_sch0;
+    if (schur_total > 0) {
+      fprintf(stderr,
+              "MSSPEC_V2_GPU_BUDGET lblock_schur_peak bytes=0 free=%zu total=%zu free_drop=0 ntiles=0\n",
+              schur_free, schur_total);
+      fflush(stderr);
+    }
+
+    const double t_luL0 = v2_now();
+    if (!half_lu::alloc(v2_hl, n_L, v2_stream, v2_blas, v2_lt, v2_lb.S_LL))
+      v2_fail("lblock_half_lu_alloc", N);
+    v2_budget("lblock_half_lu_all", 0);
+    if (!half_lu::factor(v2_hl)) v2_fail_half("lblock_half_lu_factor", N);
+    if (!half_lu::solve(v2_hl, dev_XL, R)) v2_fail_half("lblock_half_lu_solve", N);
+    half_lu::release(v2_hl);
+    if (v2_lb.S_LL) {
+      cudaFree(v2_lb.S_LL);
+      v2_lb.S_LL = NULL;
+    }
+    const double luL_s = v2_now() - t_luL0;
+
+    const double t_bs0 = v2_now();
+    V2_CHECK(cudaMalloc((void **)&dev_XH, cnt_H * sizeof(cuComplex)), "cudaMalloc_lblock_xh");
+    if (!lblock_lu::backsub_XH(v2_lb, dev_XL, dev_XH, R))
+      v2_fail_half("lblock_backsub_xh", N);
+    V2_CHECK(cudaMemcpy(host_XL, dev_XL, cnt_L * sizeof(cuComplex),
+                        cudaMemcpyDeviceToHost), "memcpy_lblock_xl");
+    V2_CHECK(cudaMemcpy(host_XH, dev_XH, cnt_H * sizeof(cuComplex),
+                        cudaMemcpyDeviceToHost), "memcpy_lblock_xh");
+    for (int r = 0; r < R; ++r) {
+      const cuDoubleComplex *br = b + (size_t)r * (size_t)N;
+      cuDoubleComplex *xr = x + (size_t)r * (size_t)N;
+      const cuComplex *xl = host_XL + (size_t)r * (size_t)n_L;
+      const cuComplex *xh = host_XH + (size_t)r * (size_t)n_H;
+      for (int i = 0; i < n_L; ++i) {
+        const int orig = v2_lb.perm_L[i];
+        xr[orig].x = (double)xl[i].x;
+        xr[orig].y = (double)xl[i].y;
+      }
+      for (int q = 0; q < n_H; ++q) {
+        const int orig = v2_lb.perm_H[q];
+        xr[orig].x = (double)xh[q].x + br[orig].x;
+        xr[orig].y = (double)xh[q].y + br[orig].y;
+      }
+    }
+    cudaFree(dev_XL);
+    cudaFree(dev_XH);
+    free(host_XL);
+    free(host_XH);
+    const double backsub_s = v2_now() - t_bs0;
+    const double lu_s = v2_now() - t_lu0;
+
+    for (size_t i = 0; i < count; ++i)
+      if (!isfinite(x[i].x) || !isfinite(x[i].y))
+        v2_fail("nonfinite_solution", N);
+
+    fprintf(stderr,
+            "MSSPEC_V2_LBLOCK n=%d nL=%d nH=%d alpha=%.4f tau=%.4g eq=1 "
+            "schur_s=%.6f luL_s=%.6f backsub_s=%.6f\n",
+            N, n_L, n_H, (double)n_H / (double)N, v2_lb.tau,
+            schur_s, luL_s, backsub_s);
+    fprintf(stderr,
+            "MSSPEC_V2_GPU method=%s n=%d nrhs=%d init_wait_s=%.6f "
+            "build_s=%.6f lu_s=%.6f refine_iters=0 refine_s=0.000000 "
+            "gpu_build=1 early_start=%d copy_s=0.000000\n",
+            v2_method_name, N, R, v2_init_wait, v2_build_s, lu_s,
+            v2_thread_started ? 1 : 0);
+    fflush(stderr);
+    return;
+  }
 
   /* Right-hand side in FP64 (kept for the residual) and FP32 (for the solves). */
   double rhs_norm = 0.0;
@@ -938,7 +1315,7 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
     double eta = v2_residual_eta(N, R, dev_b, x, dev_x, dev_r, dev_rn,
                                  host_r, host_rn, rhs_norm);
     if (!isfinite(eta)) v2_fail("refine_nonfinite", N);
-    if (v2_is_own(v2_method))
+    if (v2_is_fp16_solver(v2_method))
       fprintf(stderr, "MSSPEC_V2_GPU_REFINE method=%s correction=0 eta=%.6e\n",
               v2_method_name, eta);
     while (eta > V2_TOLERANCE && iterations < V2_MAX_CORRECTIONS) {
@@ -959,7 +1336,7 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
       eta = v2_residual_eta(N, R, dev_b, x, dev_x, dev_r, dev_rn,
                             host_r, host_rn, rhs_norm);
       if (!isfinite(eta)) v2_fail("refine_nonfinite", N);
-      if (v2_is_own(v2_method))
+      if (v2_is_fp16_solver(v2_method))
         fprintf(stderr, "MSSPEC_V2_GPU_REFINE method=%s correction=%d eta=%.6e\n",
                 v2_method_name, iterations, eta);
     }

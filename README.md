@@ -1,105 +1,133 @@
 # msspec-gpu-solvers
 
-GPU solvers for the matrix-inversion step of MsSpec, a multiple-scattering
-code for electron diffraction. The repository holds eight mixed-precision
-variants of the solve: cuSOLVER, MAGMA device, MAGMA host and an FP16-storage
-LU, each refined and unrefined.
+Mixed-precision GPU solvers for the dense multiple-scattering linear system
+in photoelectron diffraction calculations with MsSpec.
+
+The repository provides:
+
+- **`lblock_fp16_int8`** — angular-momentum-partitioned $2\times 2$ block
+  FP16/INT8 dense LU solver (`src/solver/lblock_lu.cuh`), which stores low-$\ell$
+  channels in FP16 and high-$\ell$ channels in row-scaled INT8 with cuBLASLt
+  INT8 Tensor Core Schur-complement updates (controlled by
+  `MSSPEC_V2_LBLOCK_TAU`, default `2.5e-2`).
+- **`fp16_lu`** and **`fp16_lu_refined`** — uniform FP16-storage blocked dense
+  LU solver (`src/solver/half_lu.cuh`, $4n^2$ bytes in device memory) without
+  and with FP64 iterative refinement (backward-compatible aliases:
+  `own_unrefined` and `own_refined`).
+- **Framework baselines** — `cusolver_refined`, `cusolver_unrefined`,
+  `magma_refined`, `magma_unrefined`, `magma_host_refined`, and
+  `magma_host_unrefined` for head-to-head benchmarking.
 
 ## Folder map
 
-- `src/solver/` - the GPU solver source (`msspec_v2_gpu.cu`, `half_lu.cuh`).
-- `patches/` - `msspec_gpu.patch`, the change to the stock MsSpec source that
-  adds the GPU solver (see below).
-- `scripts/` - `build_msspec_gpu.sh`, which builds MsSpec with the GPU solver.
-- `drivers/` - run drivers (Python). They import helpers from `src/` and read
-  the case files from `cases/`.
-- `src/` - run helpers (`src/run/run_case.py`), the case writers, accuracy
-  checks and plotting scripts.
-- `cases/` - case definitions (JSON) and the case manifest (CSV).
-- `LICENSE` - GNU General Public License v3.0.
+- `src/solver/` — GPU solver source (`msspec_v2_gpu.cu`, `half_lu.cuh`,
+  `lblock_lu.cuh`).
+- `patches/` — `msspec_gpu.patch`, the source patch for unmodified MsSpec that
+  adds the GPU solver hook.
+- `scripts/` — `build_msspec_gpu.sh`, which patches and builds MsSpec with the
+  GPU solver.
+- `drivers/` — Python benchmark drivers (importing helpers from `src/` and
+  reading case JSON files from `cases/`).
+- `src/` — run helpers (`src/run/run_case.py`), cluster/case generators,
+  accuracy checks, and plotting scripts.
+- `cases/` — 60 benchmark case definitions (JSON) and manifests (CSV).
+- `LICENSE` — GNU General Public License v3.0.
 
 ## Apply the MsSpec patch
 
-MsSpec itself is not included. Get it from its own project (GPL-3.0), then
-apply the patch in the root of that checkout:
+MsSpec itself is not included. Obtain MsSpec from its own repository (GPL-3.0),
+then apply the patch in the root of that checkout:
 
     cd /path/to/msspec_checkout
     patch -p1 < /path/to/msspec-gpu-solvers/patches/msspec_gpu.patch
 
-The patch changes only source files (`.f`, `.f90`, `.py`, `.c`, `.cu`, `.h`,
+The patch modifies only source files (`.f`, `.f90`, `.py`, `.c`, `.cu`, `.h`,
 `.mk`, `Makefile`, `meson.build`). Build outputs are not included.
 
-## Running the calculations
+## Build and run
 
-The drivers in `drivers/` read their paths from `drivers/paths.py`. Set these
-environment variables (only the ones your run needs):
-
-- `MSSPEC_STOCK_ROOT` - folder that contains `msspec_python3/` for unmodified
-  MsSpec. Needed for stock runs.
-- `MSSPEC_GPU_ROOT` - folder that contains `msspec_python3/` for MsSpec with
-  `patches/msspec_gpu.patch` applied and built. Needed for GPU runs.
-- `MSSPEC_GPU_LIB` - the built GPU-enabled Fortran module. Default:
-  `$MSSPEC_GPU_ROOT/msspec_python3/src/msspec/spec/fortran/_phd_mi_noso_nosp_nosym.so`.
-- `RESULTS_DIR` - where new results are written. Default: `results/runs`.
-- `CASES_DIR` - case files. Default: `cases`.
-- `WORK_DIR` - temporary files of the runs. Default: `.work` (git-ignored).
-  Set `TMPDIR` to the same folder; the drivers stop if it differs.
-- `CUDA_HOME`, `MAGMA_ROOT` - used only by the build script below.
-
-Build the GPU tree from a stock MsSpec checkout. The script copies the
-checkout, applies the patch, points the copied Makefile at this repository's
-`src/solver/msspec_v2_gpu.cu` and at nvcc, and runs the Fortran build:
+Build a GPU-enabled MsSpec tree from an unmodified MsSpec checkout. The script
+copies the checkout, applies `patches/msspec_gpu.patch`, points the copied
+Makefile at this repository's `src/solver/{msspec_v2_gpu.cu,half_lu.cuh,lblock_lu.cuh}`
+and at `nvcc`, and builds the `phagen` and `spec` Fortran modules (linking
+`-lcudart -lcublas -lcublasLt -lcusolver -lmagma` with `-O3`):
 
     CUDA_HOME=/usr/local/cuda MAGMA_ROOT=/opt/magma \
-      scripts/build_msspec_gpu.sh /path/to/stock_msspec /path/to/msspec_gpu
+      scripts/build_msspec_gpu.sh /path/to/msspec_reference /path/to/msspec_gpu
 
-Some drivers read output of an earlier driver from `$RESULTS_DIR`. They stop
-with a message if the file is missing:
+(If `nvcc` is installed under `/usr/bin/nvcc`, set `CUDA_HOME=/usr`. Override
+`GPU_NVCC_FLAGS` if targeting a CUDA architecture other than `sm_86`.)
 
-- `src/time_stock.py <output_dir> <case.json> ...` writes
-  `reference.jsonl` into `$RESULTS_DIR/reference/`. The GPU drivers
-  (`src/run_gpu_variants.py`, `drivers/step6_run.py`) read it, together with
-  the stock `result.npz` of each case in the same folder.
-- `drivers/magma_host_merge.py` reads `$RESULTS_DIR/step2/runs_final.jsonl`.
-- `drivers/step6_run.py` reads `$RESULTS_DIR/magma_host/runs_final8.jsonl`
-  (the `runs_final8.jsonl` written by `drivers/magma_host_merge.py`).
+### Solver selection and environment variables
 
-## Examples
+Select the GPU solver via `MSSPEC_V2_GPU_METHOD`:
 
-- `cases/polar/` - 30 polar-scan case files (JSON) for copper (111), silicon
-  (001) and tungsten (110).
-- `cases/stereographic/` - 30 stereographic-scan case files for the same
-  three materials.
-- `cases/manifest.csv` - one row per case (60 rows). Columns: `id`, `material`,
-  `orientation`, `energy_eV`, `radius_A`, `atoms`, `n`, `target`,
-  `relative_miss`, `scan_type`, `number_of_angles`, `memory_16n2_GiB`,
-  `sha256`.
-- `cases/probe_grid.csv` - probe values per material, energy, radius and
-  depth (101 rows).
+- `lblock_fp16_int8` — angular-momentum-partitioned FP16/INT8 dense LU
+  (optional `MSSPEC_V2_LBLOCK_TAU`, default `2.5e-2`; setting `0` disables
+  partitioning and falls back to uniform FP16 storage).
+- `fp16_lu` (alias `own_unrefined`) — uniform FP16-storage dense LU without
+  refinement.
+- `fp16_lu_refined` (alias `own_refined`) — uniform FP16-storage dense LU with
+  FP64 iterative refinement.
+- `cusolver_refined`, `cusolver_unrefined`, `magma_refined`, `magma_unrefined`,
+  `magma_host_refined`, `magma_host_unrefined` — cuSOLVER and MAGMA baselines.
 
-Smoke test: one copper polar case (n = 1210, radius 3 A), once with the stock
-code and once with the GPU variant `own_unrefined`. Each run writes
-`result.npz` and `meta.json` into `.work/smoke/`:
+The drivers in `drivers/` read their paths from `drivers/paths.py`:
 
-    export MSSPEC_STOCK_ROOT=/path/to/stock_msspec
+- `MSSPEC_STOCK_ROOT` — folder containing `msspec_python3/` for unmodified
+  reference MsSpec.
+- `MSSPEC_GPU_ROOT` — folder containing `msspec_python3/` for patched and built
+  GPU MsSpec.
+- `MSSPEC_GPU_LIB` — built GPU-enabled Fortran module (default:
+  `$MSSPEC_GPU_ROOT/msspec_python3/src/msspec/spec/fortran/_phd_mi_noso_nosp_nosym.so`).
+- `RESULTS_DIR` — output directory for new runs (default: `results/runs`).
+- `CASES_DIR` — case definitions directory (default: `cases`).
+- `WORK_DIR` — temporary directory (default: `.work`, git-ignored). Set
+  `TMPDIR` to the same folder; the drivers exit if they differ.
+- `CUDA_HOME`, `MAGMA_ROOT` — used by `scripts/build_msspec_gpu.sh`.
+
+## Examples and smoke test
+
+- `cases/polar/` — 30 polar-scan cases (JSON) for copper (111), silicon (001),
+  and tungsten (110).
+- `cases/stereographic/` — 30 stereographic-scan cases for the same three
+  materials.
+- `cases/manifest.csv` — manifest of all 60 cases (orientation, energy, radius,
+  atom count, matrix order `n`, scan type, angular count, FP64 memory).
+- `cases/probe_grid.csv` — cluster probe grid (101 rows).
+
+Smoke test on a copper (111) polar scan (`n = 1210`, 10 atoms, `R = 3 Å`,
+`150 eV`), comparing the FP64 CPU reference against `lblock_fp16_int8`,
+`fp16_lu`, and `fp16_lu_refined`:
+
+    export MSSPEC_STOCK_ROOT=/path/to/msspec_reference
     export MSSPEC_GPU_ROOT=/path/to/msspec_gpu
     CASE=cases/polar/copper_hkl_111_radius_3A_energy_150eV_depth_1_scan_polar_step_1deg.json
     mkdir -p .work/smoke
-    PYTHONPATH="$MSSPEC_STOCK_ROOT/msspec_python3/src" python3 -B src/run/run_case.py "$CASE" .work/smoke/stock
-    PYTHONPATH="$MSSPEC_GPU_ROOT/msspec_python3/src" MSSPEC_V2_GPU_METHOD=own_unrefined \
-      python3 -B src/run/run_case.py "$CASE" .work/smoke/own_unrefined
+    PYTHONPATH="$MSSPEC_STOCK_ROOT/msspec_python3/src" \
+      python3 -B src/run/run_case.py "$CASE" .work/smoke/reference
+    for M in lblock_fp16_int8 fp16_lu fp16_lu_refined; do
+      PYTHONPATH="$MSSPEC_GPU_ROOT/msspec_python3/src" MSSPEC_V2_GPU_METHOD="$M" \
+        python3 -B src/run/run_case.py "$CASE" ".work/smoke/$M"
+    done
 
-## Requirements to run the code (not included)
+## Requirements (not included)
 
-- NVIDIA CUDA toolkit with cuSOLVER.
-- MAGMA (device and host builds).
-- MsSpec, patched as described above.
-- Paths of MsSpec and of the run outputs come from environment variables;
-  see "Running the calculations".
+- NVIDIA CUDA toolkit (12.x recommended) with cuBLAS, **cuBLASLt**
+  (`-lcublasLt`), and cuSOLVER, plus an Ampere or newer GPU (`sm_86` default).
+- MAGMA (with device and host interfaces).
+- MsSpec (GPL-3.0), patched with `patches/msspec_gpu.patch`.
 
 ## Citation
 
-Citation: see `CITATION.cff`. DOI: [10.5281/zenodo.24426080](https://doi.org/10.5281/zenodo.24426080) (version 1.0.0); all versions: 10.5281/zenodo.24426079
+If you use this software, please cite `CITATION.cff` and the associated
+article:
+
+- *Mixed-precision GPU solution of the dense multiple-scattering linear system
+  in photoelectron diffraction calculations with MsSpec*, M. Benaissa, K. Hatada,
+  and D. Sébilleau.
+- Software archive (all versions, always resolves to latest):
+  [10.5281/zenodo.24426079](https://doi.org/10.5281/zenodo.24426079).
 
 ## Licence
 

@@ -1,7 +1,7 @@
 {
-  "title": "msspec-gpu-solvers: GPU solvers for the MsSpec matrix-inversion step (FP16-storage LU, MAGMA and cuSOLVER variants)",
+  "title": "msspec-gpu-solvers: GPU solvers for the MsSpec matrix-inversion step",
   "upload_type": "software",
-  "description": "GPU port of the MsSpec matrix-inversion solve with eight mixed-precision variants; a purpose-built FP16-storage LU is compared with MAGMA and cuSOLVER. The archive includes the code, the MsSpec patch, a build script, run drivers and example cases.",
+  "description": "Mixed-precision GPU solution of the dense multiple-scattering linear system in photoelectron diffraction calculations with MsSpec. Includes an angular-momentum-partitioned FP16/INT8 dense LU solver (lblock_fp16_int8), a kernel-optimized uniform FP16-storage LU solver (fp16_lu, refined and unrefined), and cuSOLVER and MAGMA baselines, together with the MsSpec patch, build script, run drivers, and benchmark cases.",
   "creators": [
     {"name": "Benaissa, Mohammed"},
     {"name": "Hatada, Keisuke"},
@@ -16,5 +16,5 @@
     "LU factorization",
     "MsSpec"
   ],
-  "version": "1.0.0"
+  "version": "2.0.0"
 }
