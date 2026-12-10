@@ -9,6 +9,8 @@ This folder gives you turnkey examples to verify accuracy and compare your GPU/C
 
 ## 1. Quick Build (RTX 5070 Ti / Blackwell / CUDA 13.x without MAGMA)
 
+See [`../HOWTO.md`](../HOWTO.md) for the complete step-by-step installation and troubleshooting guide.
+
 If you do not need the `magma_*` comparison baselines, pass `NO_MAGMA=1` so the solver builds with **CUDA alone** (`nvcc`, `cublas`, `cublasLt`, `cusolver`). Override `GPU_NVCC_FLAGS` for your GPU architecture (`sm_120` for RTX 5070 Ti / 5080, or `-arch=native`):
 
 ```bash

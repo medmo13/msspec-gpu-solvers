@@ -32,6 +32,7 @@ The repository provides:
   accuracy checks, and plotting scripts.
 - `cases/` — 60 surface benchmark case definitions (JSON), 4 deep buried-emitter cases (`cases/buried/`), and manifests (CSV).
 - `examples/` — turnkey cross-GPU benchmark & comparison runner (`examples/benchmark_compare.py`), 16 GB stress cases (`examples/cases_16gb/`), RTX A500 baseline (`examples/rtx_a500_baseline.json`), and quickstart guide (`examples/README.md`).
+- [`HOWTO.md`](HOWTO.md) — step-by-step installation, compilation (`NO_MAGMA=1` / Blackwell `sm_120` / MAGMA), and running guide.
 - `LICENSE` — GNU General Public License v3.0.
 
 ## Apply the MsSpec patch
@@ -46,6 +47,8 @@ The patch modifies only source files (`.f`, `.f90`, `.py`, `.c`, `.cu`, `.h`,
 `.mk`, `Makefile`, `meson.build`). Build outputs are not included.
 
 ## Build and run
+
+For a complete walkthrough (prerequisites, GPU architecture flags, `NO_MAGMA=1`, running your own MsSpec scripts, and troubleshooting), see **[`HOWTO.md`](HOWTO.md)**.
 
 Build a GPU-enabled MsSpec tree from an unmodified MsSpec checkout. The script
 copies the checkout, applies `patches/msspec_gpu.patch`, points the copied
