@@ -30,7 +30,8 @@ The repository provides:
   reading case JSON files from `cases/`).
 - `src/` — run helpers (`src/run/run_case.py`), cluster/case generators,
   accuracy checks, and plotting scripts.
-- `cases/` — 60 benchmark case definitions (JSON) and manifests (CSV).
+- `cases/` — 60 surface benchmark case definitions (JSON), 4 deep buried-emitter cases (`cases/buried/`), and manifests (CSV).
+- `examples/` — turnkey cross-GPU benchmark & comparison runner (`examples/benchmark_compare.py`), 16 GB stress cases (`examples/cases_16gb/`), RTX A500 baseline (`examples/rtx_a500_baseline.json`), and quickstart guide (`examples/README.md`).
 - `LICENSE` — GNU General Public License v3.0.
 
 ## Apply the MsSpec patch
@@ -55,8 +56,12 @@ and at `nvcc`, and builds the `phagen` and `spec` Fortran modules (linking
     CUDA_HOME=/usr/local/cuda MAGMA_ROOT=/opt/magma \
       scripts/build_msspec_gpu.sh /path/to/msspec_reference /path/to/msspec_gpu
 
-(If `nvcc` is installed under `/usr/bin/nvcc`, set `CUDA_HOME=/usr`. Override
-`GPU_NVCC_FLAGS` if targeting a CUDA architecture other than `sm_86`.)
+To build **without MAGMA** (CUDA only; keeps `lblock_fp16_int8`, `fp16_lu`, `fp16_lu_refined`, and `cusolver_*`), pass `NO_MAGMA=1`. On Blackwell (`RTX 5070 Ti` / `5080`, `sm_120`) or other GPUs, override `GPU_NVCC_FLAGS`:
+
+    NO_MAGMA=1 GPU_NVCC_FLAGS="-arch=sm_120 -O3 -Xcompiler=-fPIC" \
+      CUDA_HOME=/usr/local/cuda scripts/build_msspec_gpu.sh /path/to/msspec_reference /path/to/msspec_gpu
+
+(If `nvcc` is installed under `/usr/bin/nvcc`, set `CUDA_HOME=/usr`. Passing `-arch=native` also auto-detects the local GPU.)
 
 ### Solver selection and environment variables
 
@@ -87,6 +92,10 @@ The drivers in `drivers/` read their paths from `drivers/paths.py`:
 - `CUDA_HOME`, `MAGMA_ROOT` — used by `scripts/build_msspec_gpu.sh`.
 
 ## Examples and smoke test
+
+For a turnkey cross-GPU benchmark and direct side-by-side comparison against the reference RTX A500 (4 GiB) + Core i7-13700H machine (including deep buried emitters and 16 GB stress cases), see [`examples/README.md`](examples/README.md) and run:
+
+    python3 examples/benchmark_compare.py --suite quick
 
 - `cases/polar/` — 30 polar-scan cases (JSON) for copper (111), silicon (001),
   and tungsten (110).

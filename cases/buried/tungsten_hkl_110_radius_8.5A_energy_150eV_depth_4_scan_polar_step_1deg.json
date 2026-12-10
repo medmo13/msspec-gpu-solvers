@@ -1,0 +1,25 @@
+{
+ "atoms": 169,
+ "emitter_depth": 4,
+ "energy_eV": 150,
+ "hkl": [
+  1,
+  1,
+  0
+ ],
+ "id": "tungsten_hkl_110_radius_8.5A_energy_150eV_depth_4_scan_polar_step_1deg",
+ "level": "4f",
+ "material": "tungsten",
+ "matrix_order_probe": 23485,
+ "radius_A": 8.5,
+ "scan": {
+  "phi_deg": 0,
+  "theta_deg": [
+   0,
+   80,
+   81
+  ],
+  "type": "theta"
+ },
+ "scan_name": "polar_step_1deg"
+}

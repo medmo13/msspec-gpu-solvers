@@ -1,0 +1,342 @@
+{
+ "machine": {
+  "cpu": "13th Gen Intel(R) Core(TM) i7-13700H (20 logical CPUs)",
+  "cuda": "12.4",
+  "gpu": "NVIDIA RTX A500 Laptop GPU (4 GiB, sm_86)",
+  "notes": "3-repeat means for surface hero polar cases (Cu26741, Si28383, W27908); single runs for smoke, stereo, W33300 probe, and buried Cu26862 (GPU t_LU unaffected by host load).",
+  "release": "v2.0.0"
+ },
+ "cases": [
+  {
+   "id": "Cu_1210_smoke",
+   "label": "Cu(111) R=3A 150eV polar",
+   "suite": ["quick", "full"],
+   "case_path": "cases/polar/copper_hkl_111_radius_3A_energy_150eV_depth_1_scan_polar_step_1deg.json",
+   "material": "copper",
+   "n": 1210,
+   "atoms": 10,
+   "methods": {
+    "lblock_fp16_int8": {
+     "status": "ok",
+     "wall_s": 0.888,
+     "build_s": 0.002,
+     "lu_s": 0.013,
+     "refine_s": 0.0,
+     "peak_vram_mib": 391,
+     "max_d": 0.000617
+    },
+    "fp16_lu": {
+     "status": "ok",
+     "wall_s": 0.968,
+     "max_d": 0.000135
+    },
+    "fp16_lu_refined": {
+     "status": "ok",
+     "wall_s": 0.989,
+     "max_d": 1.65e-06
+    },
+    "cusolver_unrefined": {
+     "status": "ok",
+     "wall_s": 0.893,
+     "max_d": 4.95e-06
+    },
+    "cusolver_refined": {
+     "status": "ok",
+     "wall_s": 0.891,
+     "max_d": 1.65e-06
+    },
+    "stock": {
+     "status": "ok",
+     "wall_s": 1.221
+    }
+   }
+  },
+  {
+   "id": "Cu_26741_polar",
+   "label": "Cu(111) R=10.5A 150eV polar",
+   "suite": ["quick", "full"],
+   "case_path": "cases/polar/copper_hkl_111_radius_10.5A_energy_150eV_depth_1_scan_polar_step_1deg.json",
+   "material": "copper",
+   "n": 26741,
+   "atoms": 221,
+   "methods": {
+    "lblock_fp16_int8": {
+     "status": "ok",
+     "wall_s": 6.892,
+     "build_s": 0.061,
+     "lu_s": 1.720,
+     "refine_s": 0.0,
+     "peak_vram_mib": 2553,
+     "max_d": 0.00170
+    },
+    "fp16_lu": {
+     "status": "ok",
+     "wall_s": 10.727,
+     "build_s": 0.172,
+     "lu_s": 4.928,
+     "refine_s": 0.0,
+     "peak_vram_mib": 3323,
+     "max_d": 0.000451
+    },
+    "fp16_lu_refined": {
+     "status": "ok",
+     "wall_s": 18.921,
+     "build_s": 0.615,
+     "lu_s": 6.073,
+     "refine_s": 6.923,
+     "max_d": 1.44e-06,
+     "note": "pre-opt kernel baseline"
+    },
+    "cusolver_unrefined": {
+     "status": "oom_4gib"
+    },
+    "cusolver_refined": {
+     "status": "oom_4gib"
+    },
+    "stock": {
+     "status": "ok",
+     "wall_s": 272.069
+    }
+   }
+  },
+  {
+   "id": "Si_28383_polar",
+   "label": "Si(001) R=11.5A 300eV polar",
+   "suite": ["full"],
+   "case_path": "cases/polar/silicon_hkl_001_radius_11.5A_energy_300eV_depth_1_scan_polar_step_1deg.json",
+   "material": "silicon",
+   "n": 28383,
+   "atoms": 159,
+   "methods": {
+    "lblock_fp16_int8": {
+     "status": "ok",
+     "wall_s": 6.567,
+     "build_s": 0.204,
+     "lu_s": 2.993,
+     "refine_s": 0.0,
+     "peak_vram_mib": 3039,
+     "max_d": 0.000431
+    },
+    "fp16_lu": {
+     "status": "ok",
+     "wall_s": 9.518,
+     "build_s": 0.264,
+     "lu_s": 5.795,
+     "refine_s": 0.0,
+     "peak_vram_mib": 3689,
+     "max_d": 0.000484
+    },
+    "fp16_lu_refined": {
+     "status": "ok",
+     "wall_s": 17.498,
+     "build_s": 0.648,
+     "lu_s": 7.084,
+     "refine_s": 6.175,
+     "max_d": 1.90e-06,
+     "note": "pre-opt kernel baseline"
+    },
+    "cusolver_unrefined": {
+     "status": "oom_4gib"
+    },
+    "cusolver_refined": {
+     "status": "oom_4gib"
+    },
+    "stock": {
+     "status": "ok",
+     "wall_s": 446.251
+    }
+   }
+  },
+  {
+   "id": "W_27908_polar",
+   "label": "W(110) R=11A 150eV polar",
+   "suite": ["full"],
+   "case_path": "cases/polar/tungsten_hkl_110_radius_11A_energy_150eV_depth_1_scan_polar_step_1deg.json",
+   "material": "tungsten",
+   "n": 27908,
+   "atoms": 197,
+   "methods": {
+    "lblock_fp16_int8": {
+     "status": "ok",
+     "wall_s": 6.817,
+     "build_s": 0.131,
+     "lu_s": 2.276,
+     "refine_s": 0.0,
+     "peak_vram_mib": 2865,
+     "max_d": 0.00156
+    },
+    "fp16_lu": {
+     "status": "ok",
+     "wall_s": 10.245,
+     "build_s": 0.237,
+     "lu_s": 5.587,
+     "refine_s": 0.0,
+     "peak_vram_mib": 3579,
+     "max_d": 0.000832
+    },
+    "fp16_lu_refined": {
+     "status": "ok",
+     "wall_s": 28.378,
+     "build_s": 0.654,
+     "lu_s": 9.710,
+     "refine_s": 13.317,
+     "max_d": 1.32e-06,
+     "note": "pre-opt kernel baseline"
+    },
+    "cusolver_unrefined": {
+     "status": "oom_4gib"
+    },
+    "cusolver_refined": {
+     "status": "oom_4gib"
+    },
+    "stock": {
+     "status": "ok",
+     "wall_s": 307.508
+    }
+   }
+  },
+  {
+   "id": "Cu_26862_buried",
+   "label": "Cu(111) buried d=4 R=8.5A 150eV polar",
+   "suite": ["quick", "full"],
+   "case_path": "cases/buried/copper_hkl_111_radius_8.5A_energy_150eV_depth_4_scan_polar_step_1deg.json",
+   "material": "copper",
+   "n": 26862,
+   "atoms": 222,
+   "methods": {
+    "lblock_fp16_int8": {
+     "status": "ok",
+     "build_s": 0.073,
+     "lu_s": 1.749,
+     "refine_s": 0.0,
+     "peak_vram_mib": 2321,
+     "max_d": 0.00169,
+     "note": "CPU host loaded during run; compare GPU lu_s, VRAM, max_d"
+    },
+    "fp16_lu": {
+     "status": "ok",
+     "build_s": 0.086,
+     "lu_s": 4.990,
+     "refine_s": 0.0,
+     "peak_vram_mib": 3095,
+     "max_d": 0.00170,
+     "note": "CPU host loaded during run; compare GPU lu_s, VRAM, max_d"
+    },
+    "fp16_lu_refined": {
+     "status": "ok",
+     "build_s": 0.610,
+     "lu_s": 4.957,
+     "refine_s": 7.254,
+     "peak_vram_mib": 3095,
+     "max_d": 3.05e-06,
+     "note": "CPU host loaded during run; compare GPU lu_s, VRAM, max_d"
+    },
+    "cusolver_unrefined": {
+     "status": "oom_4gib"
+    },
+    "cusolver_refined": {
+     "status": "oom_4gib"
+    }
+   }
+  },
+  {
+   "id": "Cu_26741_stereo",
+   "label": "Cu(111) R=10.5A 150eV stereo",
+   "suite": ["full"],
+   "case_path": "cases/stereographic/copper_hkl_111_radius_10.5A_energy_150eV_depth_1_scan_stereographic_step_2deg.json",
+   "material": "copper",
+   "n": 26741,
+   "atoms": 221,
+   "methods": {
+    "lblock_fp16_int8": {
+     "status": "ok",
+     "wall_s": 10.066,
+     "build_s": 0.060,
+     "lu_s": 1.673,
+     "refine_s": 0.0,
+     "peak_vram_mib": 2553,
+     "max_d": 0.00163
+    }
+   }
+  },
+  {
+   "id": "W_33300_4gib_max",
+   "label": "W(110) R=11.5A 150eV polar",
+   "suite": ["quick", "full", "large16g"],
+   "case_path": "examples/cases_16gb/tungsten_hkl_110_radius_11.5A_energy_150eV_depth_1_scan_polar_step_1deg.json",
+   "material": "tungsten",
+   "n": 33300,
+   "atoms": 237,
+   "methods": {
+    "lblock_fp16_int8": {
+     "status": "ok",
+     "wall_s": 9.460,
+     "build_s": 0.268,
+     "lu_s": 3.759,
+     "refine_s": 0.0,
+     "peak_vram_mib": 3727
+    },
+    "fp16_lu": {
+     "status": "oom_4gib"
+    },
+    "fp16_lu_refined": {
+     "status": "oom_4gib"
+    },
+    "cusolver_unrefined": {
+     "status": "oom_4gib"
+    },
+    "cusolver_refined": {
+     "status": "oom_4gib"
+    }
+   }
+  },
+  {
+   "id": "Si_44k_16gb",
+   "label": "Si(001) R=13.5A 300eV polar (16 GB)",
+   "suite": ["large16g"],
+   "case_path": "examples/cases_16gb/silicon_hkl_001_radius_13.5A_energy_300eV_depth_1_scan_polar_step_1deg.json",
+   "material": "silicon",
+   "n": 44447,
+   "atoms": 263,
+   "methods": {
+    "lblock_fp16_int8": {"status": "oom_4gib"},
+    "fp16_lu": {"status": "oom_4gib"},
+    "fp16_lu_refined": {"status": "oom_4gib"},
+    "cusolver_unrefined": {"status": "oom_4gib"},
+    "cusolver_refined": {"status": "oom_4gib"}
+   }
+  },
+  {
+   "id": "Cu_46k_16gb",
+   "label": "Cu(111) R=12.5A 150eV polar (16 GB)",
+   "suite": ["large16g"],
+   "case_path": "examples/cases_16gb/copper_hkl_111_radius_12.5A_energy_150eV_depth_1_scan_polar_step_1deg.json",
+   "material": "copper",
+   "n": 45980,
+   "atoms": 380,
+   "methods": {
+    "lblock_fp16_int8": {"status": "oom_4gib"},
+    "fp16_lu": {"status": "oom_4gib"},
+    "fp16_lu_refined": {"status": "oom_4gib"},
+    "cusolver_unrefined": {"status": "oom_4gib"},
+    "cusolver_refined": {"status": "oom_4gib"}
+   }
+  },
+  {
+   "id": "W_52k_16gb",
+   "label": "W(110) R=13.5A 150eV polar (16 GB)",
+   "suite": ["large16g"],
+   "case_path": "examples/cases_16gb/tungsten_hkl_110_radius_13.5A_energy_150eV_depth_1_scan_polar_step_1deg.json",
+   "material": "tungsten",
+   "n": 52416,
+   "atoms": 364,
+   "methods": {
+    "lblock_fp16_int8": {"status": "oom_4gib"},
+    "fp16_lu": {"status": "oom_4gib"},
+    "fp16_lu_refined": {"status": "oom_4gib"},
+    "cusolver_unrefined": {"status": "oom_4gib"},
+    "cusolver_refined": {"status": "oom_4gib"}
+   }
+  }
+ ]
+}

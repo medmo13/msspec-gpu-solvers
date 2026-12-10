@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # Build a GPU-enabled MsSpec tree (the MSSPEC_GPU_ROOT of the drivers) from an unmodified MsSpec checkout.
 #
-# usage: CUDA_HOME=/usr/local/cuda [MAGMA_ROOT=/opt/magma] scripts/build_msspec_gpu.sh <msspec_root> <gpu_root_out>
+# usage: CUDA_HOME=/usr/local/cuda [MAGMA_ROOT=/opt/magma] [NO_MAGMA=1] scripts/build_msspec_gpu.sh <msspec_root> <gpu_root_out>
 #   <msspec_root>   folder that contains msspec_python3/ (unmodified MsSpec). It is copied, never changed.
 #   <gpu_root_out>  new folder; must not exist yet.
 #   CUDA_HOME       CUDA toolkit folder (must contain bin/nvcc). Required.
 #   MAGMA_ROOT      MAGMA folder (include/, lib/). Optional; if unset, the system MAGMA is used.
+#   NO_MAGMA=1      Build without MAGMA (disables magma_* comparison baselines; keeps
+#                   lblock_fp16_int8, fp16_lu, fp16_lu_refined, and cusolver_* solvers).
 #
 # Steps: copy the MsSpec tree; apply patches/msspec_gpu.patch (-p1); point the copied spec Makefile at this
 # repository's src/solver/{msspec_v2_gpu.cu,half_lu.cuh,lblock_lu.cuh} and at nvcc; build the phagen and spec
 # Fortran modules with "make all" with PYTHON=python3 NO_VENV=1. The GPU solver is one object (msspec_v2_gpu.o)
-# linked with -lcudart -lcublas -lcublasLt -lcusolver -lmagma into _phd_mi_noso_nosp_nosym.so.
-# Default compile flags: nvcc -arch=sm_86 -O3 -Xcompiler=-fPIC (override GPU_NVCC_FLAGS if needed).
+# linked with -lcudart -lcublas -lcublasLt -lcusolver [-lmagma] into _phd_mi_noso_nosp_nosym.so.
+# Default compile flags: nvcc -arch=sm_86 -O3 -Xcompiler=-fPIC
+# Override GPU_NVCC_FLAGS for other GPUs, e.g.:
+#   RTX 5070 Ti / Blackwell (CUDA 12.8+/13.x): GPU_NVCC_FLAGS="-arch=sm_120 -O3 -Xcompiler=-fPIC"
+#   Auto-detect local GPU:                   GPU_NVCC_FLAGS="-arch=native -O3 -Xcompiler=-fPIC"
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -29,7 +34,9 @@ NVCC="$CUDA_HOME/bin/nvcc"
 
 GPU_NVCC_FLAGS="${GPU_NVCC_FLAGS:--arch=sm_86 -O3 -Xcompiler=-fPIC}"
 MAGMA_LINK_FLAGS="-L$CUDA_HOME/lib64"
-if [ -n "${MAGMA_ROOT:-}" ]; then
+if [ "${NO_MAGMA:-0}" = "1" ]; then
+    GPU_NVCC_FLAGS="$GPU_NVCC_FLAGS -DMSSPEC_NO_MAGMA"
+elif [ -n "${MAGMA_ROOT:-}" ]; then
     GPU_NVCC_FLAGS="$GPU_NVCC_FLAGS -I$MAGMA_ROOT/include"
     MAGMA_LINK_FLAGS="$MAGMA_LINK_FLAGS -L$MAGMA_ROOT/lib"
 fi
@@ -52,6 +59,12 @@ sed -i \
     -e 's|/usr/bin/nvcc -arch=sm_86 -O3 -Xcompiler=-fPIC -c \$< -o \$@|$(NVCC) $(GPU_NVCC_FLAGS) -c $< -o $@|' \
     -e 's|^EXTRA_LINK_FLAGS = -lcudart|EXTRA_LINK_FLAGS = $(MAGMA_LINK_FLAGS) -lcudart|' \
     "$MK"
+if [ "${NO_MAGMA:-0}" = "1" ]; then
+    sed -i \
+        -e 's/ -lmagma//g' \
+        -e 's|^EXTRA_LDFLAGS = -Wl,--no-as-needed|EXTRA_LDFLAGS = -Wl,--no-as-needed -lstdc++|' \
+        "$MK"
+fi
 for pattern in \
     "$REPO/src/solver/msspec_v2_gpu.cu" \
     "$REPO/src/solver/half_lu.cuh" \

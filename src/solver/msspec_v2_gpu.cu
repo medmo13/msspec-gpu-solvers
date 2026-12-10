@@ -55,7 +55,9 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cusolverDn.h>
+#ifndef MSSPEC_NO_MAGMA
 #include <magma_v2.h>
+#endif
 
 #include "half_lu.cuh"
 #include "lblock_lu.cuh"
@@ -116,7 +118,9 @@ static cublasHandle_t v2_blas = NULL;
 static cublasLtHandle_t v2_lt = NULL;
 static cusolverDnHandle_t v2_solver = NULL;
 static int v2_use_magma = 0;
+#ifndef MSSPEC_NO_MAGMA
 static magma_queue_t v2_magma_queue = NULL;
+#endif
 static int *v2_ipiv_host = NULL;
 static cuComplex *v2_host_matrix = NULL;  /* magma_host_*: FP32 matrix in pinned host memory */
 static half_lu::HalfLU v2_hl;          /* fp16_lu* / lblock_fp16_int8: FP16 matrix and blocked LU workspace */
@@ -350,6 +354,7 @@ static int v2_init_gpu(void) {
     cudaGetLastError();
   }
   if (v2_use_magma) {
+#ifndef MSSPEC_NO_MAGMA
     if (magma_init() != MAGMA_SUCCESS) {
       snprintf(v2_init_what, sizeof v2_init_what, "init:magma_init");
       return 1;
@@ -360,6 +365,10 @@ static int v2_init_gpu(void) {
       snprintf(v2_init_what, sizeof v2_init_what, "init:magma_queue");
       return 1;
     }
+#else
+    snprintf(v2_init_what, sizeof v2_init_what, "init:magma_not_compiled");
+    return 1;
+#endif
   }
   return 0;
 }
@@ -578,6 +587,7 @@ static void v2_factor(int N) {
     return;
   }
   if (v2_is_magma_host(v2_method)) {
+#ifndef MSSPEC_NO_MAGMA
     /* magma_cgetrf: CPU interface, hybrid; MAGMA moves blocks to the GPU itself. Pivots are 1-based (LAPACK). */
     magma_int_t info = 0;
     if (magma_cgetrf(N, N, v2_host_matrix, N, v2_ipiv_host, &info) !=
@@ -586,8 +596,12 @@ static void v2_factor(int N) {
     V2_CHECK(cudaDeviceSynchronize(), "magma_host_getrf_sync");
     if (info != 0) v2_fail_code("magma_host_getrf_info", info, N);
     return;
+#else
+    v2_fail("magma_not_compiled", N);
+#endif
   }
   if (v2_use_magma) {
+#ifndef MSSPEC_NO_MAGMA
     magma_int_t info = 0;
     if (magma_cgetrf_gpu(N, N, v2_matrix, N, v2_ipiv_host, &info) !=
         MAGMA_SUCCESS)
@@ -595,6 +609,9 @@ static void v2_factor(int N) {
     V2_CHECK(cudaDeviceSynchronize(), "magma_getrf_sync");
     if (info != 0) v2_fail_code("magma_getrf_info", info, N);
     return;
+#else
+    v2_fail("magma_not_compiled", N);
+#endif
   }
   if (cusolverDnCgetrf(v2_solver, N, N, v2_matrix, N, v2_work, v2_ipiv,
                        v2_info) != CUSOLVER_STATUS_SUCCESS)
@@ -626,6 +643,7 @@ static void v2_solve32(int N, int R, cuComplex *rhs, int pass) {
     return;
   }
   if (v2_use_magma) {
+#ifndef MSSPEC_NO_MAGMA
     magma_int_t info = 0;
     if (magma_cgetrs_gpu(MagmaNoTrans, N, R, v2_matrix, N, v2_ipiv_host, rhs,
                          N, &info) != MAGMA_SUCCESS)
@@ -633,6 +651,9 @@ static void v2_solve32(int N, int R, cuComplex *rhs, int pass) {
     V2_CHECK(cudaDeviceSynchronize(), "magma_getrs_sync");
     if (info != 0) v2_fail_code("magma_getrs_info", info, N);
     return;
+#else
+    v2_fail("magma_not_compiled", N);
+#endif
   }
   if (cusolverDnCgetrs(v2_solver, CUBLAS_OP_N, N, R, v2_matrix, N, v2_ipiv,
                        rhs, N, v2_info) != CUSOLVER_STATUS_SUCCESS)
@@ -656,6 +677,9 @@ extern "C" void msspec_v2_gpu_begin_(
   v2_method = v2_parse_method(v2_method_name);
   if (v2_method == V2_NONE) v2_fail("unknown_method", *n);
   v2_use_magma = v2_is_magma(v2_method);
+#ifdef MSSPEC_NO_MAGMA
+  if (v2_use_magma) v2_fail("magma_not_compiled", *n);
+#endif
   v2_cpu_build_requested = v2_env_is("MSSPEC_V2_GPU_BUILD", "0");
   v2_cpu_build = 0;
   if (v2_cpu_build_requested && v2_refines())

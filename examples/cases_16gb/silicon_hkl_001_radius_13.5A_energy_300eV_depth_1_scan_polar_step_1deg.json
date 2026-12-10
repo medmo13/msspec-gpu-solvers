@@ -1,0 +1,24 @@
+{
+ "atoms": 263,
+ "emitter_depth": 1,
+ "energy_eV": 300,
+ "hkl": [
+  0,
+  0,
+  1
+ ],
+ "id": "silicon_hkl_001_radius_13.5A_energy_300eV_depth_1_scan_polar_step_1deg",
+ "level": "2p",
+ "material": "silicon",
+ "radius_A": 13.5,
+ "scan": {
+  "phi_deg": 0,
+  "theta_deg": [
+   0,
+   80,
+   81
+  ],
+  "type": "theta"
+ },
+ "scan_name": "polar_step_1deg"
+}

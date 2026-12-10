@@ -22,3 +22,5 @@ __pycache__/
 # Run outputs and scratch (created by the drivers and by hand; never committed)
 .work/
 .scratch/
+.msspec_gpu/
+examples/results/
