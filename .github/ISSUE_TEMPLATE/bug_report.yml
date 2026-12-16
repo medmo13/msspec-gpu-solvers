@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report reproducible numerical discrepancies, build issues, or unexpected runtime behavior.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem Description
+      description: Concisely describe what went wrong and what physical or numerical output you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproducer
+      description: Provide the cluster/input configuration, build flags, and exact command to reproduce the issue.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, compiler/CUDA/Python versions, CPU threads, and GPU model (if applicable).
+    validations:
+      required: true

@@ -24,3 +24,7 @@ __pycache__/
 .scratch/
 .msspec_gpu/
 examples/results/
+
+# Documentation build and manuscript drafts
+site/
+paper/

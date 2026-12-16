@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose new physical models, solver backends, or API enhancements.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Scientific or Computational Motivation
+      description: Describe the physics, numerical method, or workflow that motivates this enhancement.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Interface & Verification
+      description: Outline the expected CLI/Python API and how accuracy against reference baselines should be tested.
+    validations:
+      required: false
