@@ -74,7 +74,7 @@ The repository ships 60 surface cases (`cases/polar/`, `cases/stereographic/`), 
 
 ```bibtex
 @software{benaissa2026msspec_gpu_solvers,
-  author  = {Benaissa, Mohammed and Hatada, Keisuke and S{\'e}billeau, Didier},
+  author  = {Benaissa, Mohammed},
   title   = {{msspec-gpu-solvers}: GPU solvers for the MsSpec matrix-inversion step},
   year    = {2026},
   version = {2.0.0},

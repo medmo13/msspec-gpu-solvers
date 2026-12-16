@@ -5,10 +5,6 @@ type: software
 authors:
   - family-names: Benaissa
     given-names: Mohammed
-  - family-names: Hatada
-    given-names: Keisuke
-  - family-names: Sébilleau
-    given-names: Didier
 license: GPL-3.0
 repository-code: "https://github.com/medmo13/msspec-gpu-solvers"
 doi: 10.5281/zenodo.24426079

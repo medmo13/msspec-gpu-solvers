@@ -3,9 +3,7 @@
   "upload_type": "software",
   "description": "Mixed-precision GPU solution of the dense multiple-scattering linear system in photoelectron diffraction calculations with MsSpec. Includes an angular-momentum-partitioned FP16/INT8 dense LU solver (lblock_fp16_int8), a kernel-optimized uniform FP16-storage LU solver (fp16_lu, refined and unrefined), and cuSOLVER and MAGMA baselines, together with the MsSpec patch, build script, run drivers, and benchmark cases.",
   "creators": [
-    {"name": "Benaissa, Mohammed"},
-    {"name": "Hatada, Keisuke"},
-    {"name": "Sébilleau, Didier"}
+    {"name": "Benaissa, Mohammed"}
   ],
   "license": "GPL-3.0",
   "keywords": [
