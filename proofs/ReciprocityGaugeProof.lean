@@ -379,6 +379,27 @@ theorem reciprocity_schur_symmetry {nL nH : Nat}
     apply finSum_congr S; intro p
     exact S.mul_comm (M_HL p j) (M_HL p i)
 
+/-- Theorem 5a: Host-streamed column-block lower-triangle Schur evaluation
+produces the exact same matrix entry as full GPU-resident `(M_LL - M_HL^T M_HL)`. -/
+theorem schur_colblock_exact {nL nH wI wJ : Nat}
+    (M_LL : Fin nL → Fin nL → K)
+    (M_HL : Fin nH → Fin nL → K)
+    (rowMap : Fin wI → Fin nL)
+    (colMap : Fin wJ → Fin nL)
+    (M_HL_I : Fin nH → Fin wI → K)
+    (M_HL_J : Fin nH → Fin wJ → K)
+    (hI : ∀ p r, M_HL_I p r = M_HL p (rowMap r))
+    (hJ : ∀ p c, M_HL_J p c = M_HL p (colMap c))
+    (r : Fin wI) (c : Fin wJ) :
+    S.sub (M_LL (rowMap r) (colMap c))
+          (matMul S (matTrans M_HL_I) M_HL_J r c) =
+    matSub S M_LL (matMul S (matTrans M_HL) M_HL) (rowMap r) (colMap c) := by
+  simp only [matSub, matMul, matTrans]
+  congr 1
+  apply finSum_congr S
+  intro p
+  rw [hI p r, hJ p c]
+
 end MatrixOps
 
 /-! ## Theorem 5: Exact VRAM Storage Advantage of `sym_lblock_fp16_int8` -/
@@ -399,6 +420,35 @@ theorem sym_lblock_storage_strictly_less (nL nH : Nat) (hL : nL > 0) (hH : nH > 
     have h1 : nL ≤ nL + nH := Nat.le_add_right nL nH
     have h2 : nL * (nL + nH) ≤ (nL + nH) * (nL + nH) := Nat.mul_le_mul_right (nL + nH) h1
     have h3 : nL * (nL + nH) = nL * nL + nL * nH := Nat.mul_add nL nL nH
+    omega
+
+/-- Theorem 6: Host-streamed `M_HL_i8` reduces peak resident GPU storage to
+`mStreamed = 2 nL^2` (`2(1-alpha)^2 n^2` bytes), which is strictly smaller than
+`mSym` for all `nL, nH > 0`, and achieves `>= 7x` GPU memory reduction (`7 * mStreamed <= 4 n^2`)
+whenever high-l fraction `alpha >= 0.47` (`100 * nL <= 53 * n`). -/
+theorem streamed_sym_gpu_storage_strictly_less (nL nH : Nat) (hL : nL > 0) (hH : nH > 0) :
+    let mStreamed : Nat := 2 * (nL * nL)
+    let mSym : Nat := 2 * (nL * nL) + 2 * (nL * nH)
+    let n : Nat := nL + nH
+    mStreamed < mSym ∧ (100 * nL ≤ 53 * n → 7 * mStreamed ≤ 4 * (n * n)) := by
+  intro mStreamed mSym n
+  have hprod : nL * nH > 0 := Nat.mul_pos hL hH
+  constructor
+  · dsimp only [mStreamed, mSym]
+    omega
+  · intro h_alpha
+    have hsq : (100 * nL) * (100 * nL) ≤ (53 * n) * (53 * n) :=
+      Nat.mul_le_mul h_alpha h_alpha
+    have h_mul1 : (100 * nL) * (100 * nL) = 10000 * (nL * nL) := by
+      simp only [Nat.mul_assoc]
+      rw [Nat.mul_left_comm nL 100 nL, ← Nat.mul_assoc 100 100 (nL * nL)]
+    have h_mul2 : (53 * n) * (53 * n) = 2809 * (n * n) := by
+      simp only [Nat.mul_assoc]
+      rw [Nat.mul_left_comm n 53 n, ← Nat.mul_assoc 53 53 (n * n)]
+    have h_scaled : 10000 * (nL * nL) ≤ 2809 * (n * n) := by
+      rw [← h_mul1, ← h_mul2]
+      exact hsq
+    dsimp only [mStreamed]
     omega
 
 end ReciprocityGauge

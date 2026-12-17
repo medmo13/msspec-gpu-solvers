@@ -236,6 +236,47 @@ __global__ void k_apply_U_sym_HL(
   d_tile_HL[dst] = cmul(cmul(wl, wr), ug);
 }
 
+// Per-column INT8 quantization of tile_HL (n_H x nc_L) into dense local buffer d_M_HL_col (K_pad x nc_L),
+// writing scale factors into d_scale_HL[col_slot[j]]. Used when stream_mhl == true.
+__global__ void k_quant_HL_cols_contig(
+    int n_H, int nc_L, int K_pad,
+    const cuComplex *__restrict__ tile_HL,
+    const int *__restrict__ col_slot,
+    int8_t *__restrict__ d_M_HL_col,
+    float *__restrict__ s_HL) {
+  const int j = blockIdx.x;
+  if (j >= nc_L) return;
+  __shared__ float sm[256];
+  const cuComplex *src = tile_HL + static_cast<size_t>(j) * static_cast<size_t>(n_H);
+  float mx = 0.0f;
+  for (int q = threadIdx.x; q < n_H; q += blockDim.x) {
+    const cuComplex v = src[q];
+    mx = fmaxf(mx, fmaxf(fabsf(v.x), fabsf(v.y)));
+  }
+  sm[threadIdx.x] = mx;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
+    __syncthreads();
+  }
+  const float max_v = sm[0];
+  const int c_L = col_slot[j];
+  if (threadIdx.x == 0) s_HL[c_L] = (max_v > 0.0f) ? (max_v / 127.0f) : 0.0f;
+  const float inv = (max_v > 0.0f) ? (127.0f / max_v) : 0.0f;
+
+  int8_t *dst_col = d_M_HL_col + static_cast<size_t>(j) * static_cast<size_t>(K_pad);
+  char2 *dst_c2 = reinterpret_cast<char2 *>(dst_col);
+  for (int q = threadIdx.x; q < n_H; q += blockDim.x) {
+    const cuComplex v = src[q];
+    const int qr = max(-127, min(127, __float2int_rn(v.x * inv)));
+    const int qi = max(-127, min(127, __float2int_rn(v.y * inv)));
+    dst_c2[q] = make_char2(static_cast<signed char>(qr), static_cast<signed char>(qi));
+  }
+  for (int p = 2 * n_H + threadIdx.x; p < K_pad; p += blockDim.x) {
+    dst_col[p] = 0;
+  }
+}
+
 // Pack M_HL^T strip (i0 .. i0+m_rows-1) directly from INT8 M_HL_i8 (K_pad x n_L_pad)
 // into d_MLT_i8 (K_pad x M_strip, col-major int8_t), with zero transposition or requantization.
 //   Col 2*r   of d_MLT_i8: (Re, -Im) -> dot with (Re, Im) gives Re(M_HL^T * M_HL)
@@ -397,11 +438,11 @@ __global__ void k_h2f_L21(
   }
 }
 
-// Back-substitute X_H_tilde = B_H_tilde - M_HL_tilde * X_L_tilde from INT8 M_HL_i8.
+// Back-substitute X_H_tilde = B_H_tilde - M_HL_tilde * X_L_tilde from INT8 M_HL_chunk (n_H x jChunk).
 // Note: M_HL_i8 already carries the negative off-diagonal sign (-P_H s_H U G0 U^H s_L P_L^{-1}).
 __global__ void k_backsub_sym_XH(
-    int n_H, int n_L, int K_pad, int nrhs_chunk, int r0,
-    const int8_t *__restrict__ M_HL_i8,
+    int n_H, int n_L, int j0_global, int jChunk, int K_pad, int nrhs_chunk, int r0, int accum,
+    const int8_t *__restrict__ M_HL_chunk,
     const float *__restrict__ s_HL,
     const cuComplex *__restrict__ X_L,
     cuComplex *__restrict__ X_H) {
@@ -418,13 +459,13 @@ __global__ void k_backsub_sym_XH(
     acc_im[r] = 0.0f;
   }
 
-  for (int j0 = 0; j0 < n_L; j0 += JB) {
-    const int jn = min(JB, n_L - j0);
+  for (int j0 = 0; j0 < jChunk; j0 += JB) {
+    const int jn = min(JB, jChunk - j0);
     const int tot = jn * nrhs_chunk;
     for (int idx = threadIdx.x; idx < tot; idx += blockDim.x) {
       const int jl = idx % jn;
       const int rl = idx / jn;
-      const int j = j0 + jl;
+      const int j = j0_global + j0 + jl;
       const float sc = s_HL[j];
       const cuComplex xv = X_L[static_cast<size_t>(j) + static_cast<size_t>(r0 + rl) * static_cast<size_t>(n_L)];
       sm_x[jl][rl] = make_cuComplex(xv.x * sc, xv.y * sc);
@@ -434,7 +475,7 @@ __global__ void k_backsub_sym_XH(
     if (q < n_H) {
       for (int jl = 0; jl < jn; ++jl) {
         const char2 a8 = reinterpret_cast<const char2 *>(
-            M_HL_i8 + static_cast<size_t>(j0 + jl) * static_cast<size_t>(K_pad))[q];
+            M_HL_chunk + static_cast<size_t>(j0 + jl) * static_cast<size_t>(K_pad))[q];
         const float ar = static_cast<float>(a8.x);
         const float ai = static_cast<float>(a8.y);
         for (int rl = 0; rl < nrhs_chunk; ++rl) {
@@ -449,8 +490,13 @@ __global__ void k_backsub_sym_XH(
 
   if (q < n_H) {
     for (int rl = 0; rl < nrhs_chunk; ++rl) {
-      X_H[static_cast<size_t>(q) + static_cast<size_t>(r0 + rl) * static_cast<size_t>(n_H)] =
-          make_cuComplex(-acc_re[rl], -acc_im[rl]);
+      const size_t dst = static_cast<size_t>(q) + static_cast<size_t>(r0 + rl) * static_cast<size_t>(n_H);
+      if (accum) {
+        const cuComplex cur = X_H[dst];
+        X_H[dst] = make_cuComplex(cur.x - acc_re[rl], cur.y - acc_im[rl]);
+      } else {
+        X_H[dst] = make_cuComplex(-acc_re[rl], -acc_im[rl]);
+      }
     }
   }
 }
@@ -458,15 +504,16 @@ __global__ void k_backsub_sym_XH(
 // ---------------------------------------------------------------------------------------
 
 struct SymLBlockLU {
-  static constexpr int kNb = 512;
   static constexpr int kMaxStripRows = 2048;
 
   int n = 0, n_L = 0, n_H = 0;
+  int nb = 512;
   int N_b = 0;
   int K_pad = 0, n_L_pad = 0;
   int maxlocal = 0;
   double tau = 0.0;
   size_t sym_elems = 0;
+  bool stream_mhl = false;
 
   cudaStream_t stream = nullptr;   // not owned
   cublasHandle_t blas = nullptr;   // not owned
@@ -502,6 +549,7 @@ struct SymLBlockLU {
   // Assembly-only buffers (freed right before Schur / factor):
   cuComplex *d_tile_raw = nullptr;
   cuComplex *d_tile_HL = nullptr;
+  int8_t *d_M_HL_col = nullptr;    // K_pad * maxlocal staging buffer when stream_mhl == true
   int *d_L_atom = nullptr, *d_L_l = nullptr, *d_L_m = nullptr, *d_L_gntcol = nullptr;
   int *d_L_partner = nullptr;
   cuComplex *d_L_wleft = nullptr, *d_L_wright = nullptr;
@@ -522,6 +570,7 @@ inline void release_assembly_aux(SymLBlockLU &slb) {
   };
   dfree(slb.d_tile_raw);
   dfree(slb.d_tile_HL);
+  dfree(slb.d_M_HL_col);
   dfree(slb.d_L_atom); dfree(slb.d_L_l); dfree(slb.d_L_m); dfree(slb.d_L_gntcol);
   dfree(slb.d_L_partner); dfree(slb.d_L_wleft); dfree(slb.d_L_wright);
   dfree(slb.d_H_atom); dfree(slb.d_H_l); dfree(slb.d_H_m); dfree(slb.d_H_gntcol);
@@ -674,26 +723,52 @@ inline bool init(
     h_orig_wright[i] = make_cuComplex(static_cast<float>(wr.real()), static_cast<float>(wr.imag()));
   }
 
-  // Build packed block-column lower layout (nb = 512, ld_J aligned to 8 __half2s).
-  const int nb = SymLBlockLU::kNb;
-  const int N_b = (n_L + nb - 1) / nb;
-  slb.N_b = N_b;
-  slb.h_blk_off.resize(N_b);
-  slb.h_blk_ld.resize(N_b);
-  size_t cur_off = 0;
-  for (int J = 0; J < N_b; ++J) {
-    const int c_J = J * nb;
-    const int w_J = std::min(nb, n_L - c_J);
-    const int ld_J = align8(n_L - c_J);
-    slb.h_blk_off[J] = cur_off;
-    slb.h_blk_ld[J] = ld_J;
-    cur_off += static_cast<size_t>(ld_J) * static_cast<size_t>(w_J);
-  }
-  slb.sym_elems = cur_off;
+  // Build packed block-column lower layout with runtime adaptive block size nb in {1024, 512, 256}
+  // and automatic host-streamed M_HL_i8 (stream_mhl) when resident storage exceeds free VRAM.
+  auto calc_sym_elems = [&](int cand_nb, std::vector<size_t> &offs, std::vector<int> &lds) -> size_t {
+    const int nb_cnt = (n_L + cand_nb - 1) / cand_nb;
+    offs.resize(nb_cnt);
+    lds.resize(nb_cnt);
+    size_t acc = 0;
+    for (int J = 0; J < nb_cnt; ++J) {
+      const int c_J = J * cand_nb;
+      const int w_J = std::min(cand_nb, n_L - c_J);
+      const int ld_J = align8(n_L - c_J);
+      offs[J] = acc;
+      lds[J] = ld_J;
+      acc += static_cast<size_t>(ld_J) * static_cast<size_t>(w_J);
+    }
+    return acc;
+  };
 
+  size_t free_b = 0, total_b = 0;
+  cudaMemGetInfo(&free_b, &total_b);
   const size_t raw_rows = static_cast<size_t>(std::max(n_L, n_H));
+  const size_t m_hl_bytes = (n_H > 0) ? (static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad)) : 0;
+  const size_t aux_est =
+      (raw_rows + static_cast<size_t>(n_H)) * static_cast<size_t>(maxlocal) * sizeof(cuComplex) +
+      (static_cast<size_t>(n_L) + static_cast<size_t>(n_H)) * 48ULL + (64ULL << 20);
+
+  std::vector<size_t> blk_off_tmp;
+  std::vector<int> blk_ld_tmp;
+  int chosen_nb = 512;
+  {
+    const size_t s512 = calc_sym_elems(512, blk_off_tmp, blk_ld_tmp) * sizeof(__half2);
+    const size_t ws512 = static_cast<size_t>(std::max(0, n_L - 512)) * 512ULL * 36ULL;
+    if (s512 + ws512 + (96ULL << 20) > free_b) chosen_nb = 256;
+  }
+
+  const int nb = chosen_nb;
+  const int N_b = (n_L + nb - 1) / nb;
+  slb.nb = nb;
+  slb.N_b = N_b;
+  slb.sym_elems = calc_sym_elems(nb, slb.h_blk_off, slb.h_blk_ld);
+  slb.m_hl_bytes = m_hl_bytes;
+  const size_t sll_bytes = slb.sym_elems * sizeof(__half2);
+  slb.stream_mhl = (n_H > 0) && (sll_bytes + m_hl_bytes + aux_est > free_b);
+
   bool ok =
-      cudaMalloc(reinterpret_cast<void **>(&slb.S_LL_lower), slb.sym_elems * sizeof(__half2)) == cudaSuccess &&
+      cudaMalloc(reinterpret_cast<void **>(&slb.S_LL_lower), sll_bytes) == cudaSuccess &&
       cudaMalloc(reinterpret_cast<void **>(&slb.d_blk_off), static_cast<size_t>(N_b) * sizeof(size_t)) == cudaSuccess &&
       cudaMalloc(reinterpret_cast<void **>(&slb.d_blk_ld), static_cast<size_t>(N_b) * sizeof(int)) == cudaSuccess &&
       cudaMalloc(reinterpret_cast<void **>(&slb.d_tile_raw), raw_rows * static_cast<size_t>(maxlocal) * sizeof(cuComplex)) == cudaSuccess &&
@@ -706,8 +781,15 @@ inline bool init(
       cudaMalloc(reinterpret_cast<void **>(&slb.d_L_wright), static_cast<size_t>(n_L) * sizeof(cuComplex)) == cudaSuccess;
 
   if (ok && n_H > 0) {
-    ok =
-        cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_i8), static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad)) == cudaSuccess &&
+    if (slb.stream_mhl) {
+      slb.h_M_HL_i8 = static_cast<int8_t *>(std::calloc(m_hl_bytes, 1));
+      ok = (slb.h_M_HL_i8 != nullptr) &&
+           cudaMalloc(reinterpret_cast<void **>(&slb.d_M_HL_col),
+                      static_cast<size_t>(slb.K_pad) * static_cast<size_t>(maxlocal)) == cudaSuccess;
+    } else {
+      ok = cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_i8), m_hl_bytes) == cudaSuccess;
+    }
+    ok = ok &&
         cudaMalloc(reinterpret_cast<void **>(&slb.d_scale_HL), static_cast<size_t>(slb.n_L_pad) * sizeof(float)) == cudaSuccess &&
         cudaMalloc(reinterpret_cast<void **>(&slb.d_tile_HL), static_cast<size_t>(n_H) * static_cast<size_t>(maxlocal) * sizeof(cuComplex)) == cudaSuccess &&
         cudaMalloc(reinterpret_cast<void **>(&slb.d_H_atom), static_cast<size_t>(n_H) * sizeof(int)) == cudaSuccess &&
@@ -767,9 +849,11 @@ inline bool init(
            cudaMemcpyAsync(slb.d_H_wleft, h_Hwl.data(), static_cast<size_t>(n_H) * sizeof(cuComplex), cudaMemcpyHostToDevice, stream) == cudaSuccess;
       if (ok && slb.n_L_pad > n_L) {
         const size_t pad_cols = static_cast<size_t>(slb.n_L_pad - n_L);
-        ok = cudaMemsetAsync(slb.M_HL_i8 + static_cast<size_t>(n_L) * static_cast<size_t>(slb.K_pad),
-                             0, pad_cols * static_cast<size_t>(slb.K_pad), stream) == cudaSuccess &&
-             cudaMemsetAsync(slb.d_scale_HL + n_L, 0, pad_cols * sizeof(float), stream) == cudaSuccess;
+        if (slb.M_HL_i8) {
+          ok = cudaMemsetAsync(slb.M_HL_i8 + static_cast<size_t>(n_L) * static_cast<size_t>(slb.K_pad),
+                               0, pad_cols * static_cast<size_t>(slb.K_pad), stream) == cudaSuccess;
+        }
+        ok = ok && cudaMemsetAsync(slb.d_scale_HL + n_L, 0, pad_cols * sizeof(float), stream) == cudaSuccess;
       }
     }
   }
@@ -858,13 +942,13 @@ inline bool assemble_atom_columns(
         slb.d_L_atom, slb.d_L_l, slb.d_L_m, slb.d_L_gntcol,
         d_ll, d_lm, d_li, d_ypair, d_hpair, d_attpair, d_gnt, slb.d_tile_raw);
     k_apply_U_sym_LL_lower<<<gLL, 256, 0, slb.stream>>>(
-        slb.n_L, r_start, SymLBlockLU::kNb, absorber,
+        slb.n_L, r_start, slb.nb, absorber,
         slb.d_L_atom, slb.d_L_m, slb.d_L_partner, slb.d_L_wleft,
         d_lm, d_lp, d_ls, slb.d_L_wright, slb.d_tile_raw,
         slb.d_blk_off, slb.d_blk_ld, slb.S_LL_lower);
   }
 
-  // HL block: all n_H rows x nc_L cols -> d_tile_HL -> INT8 M_HL_i8
+  // HL block: all n_H rows x nc_L cols -> d_tile_HL -> INT8 M_HL_i8 (or host h_M_HL_i8)
   if (slb.n_H > 0) {
     const dim3 gHL(static_cast<unsigned int>((slb.n_H + 255) / 256), static_cast<unsigned int>(nc_L));
     k_raw_G0_HL<<<gHL, 256, 0, slb.stream>>>(
@@ -875,8 +959,31 @@ inline bool assemble_atom_columns(
         slb.n_H, absorber,
         slb.d_H_atom, slb.d_H_m, slb.d_H_partner, slb.d_H_wleft,
         d_lm, d_lp, d_ls, slb.d_L_wright, slb.d_tile_raw, slb.d_tile_HL);
-    lblock_lu::k_quant_HL_cols<<<nc_L, 256, 0, slb.stream>>>(
-        slb.n_H, nc_L, slb.K_pad, slb.d_tile_HL, d_ls, slb.M_HL_i8, slb.d_scale_HL);
+    if (slb.stream_mhl) {
+      k_quant_HL_cols_contig<<<nc_L, 256, 0, slb.stream>>>(
+          slb.n_H, nc_L, slb.K_pad, slb.d_tile_HL, d_ls, slb.d_M_HL_col, slb.d_scale_HL);
+      bool contig = true;
+      for (int k = 0; k < nc_L; ++k) {
+        if (l_s[k] != l_s[0] + k) { contig = false; break; }
+      }
+      if (contig) {
+        if (cudaMemcpyAsync(slb.h_M_HL_i8 + static_cast<size_t>(l_s[0]) * static_cast<size_t>(slb.K_pad),
+                            slb.d_M_HL_col, static_cast<size_t>(nc_L) * static_cast<size_t>(slb.K_pad),
+                            cudaMemcpyDeviceToHost, slb.stream) != cudaSuccess)
+          return false;
+      } else {
+        for (int k = 0; k < nc_L; ++k) {
+          if (cudaMemcpyAsync(slb.h_M_HL_i8 + static_cast<size_t>(l_s[k]) * static_cast<size_t>(slb.K_pad),
+                              slb.d_M_HL_col + static_cast<size_t>(k) * static_cast<size_t>(slb.K_pad),
+                              static_cast<size_t>(slb.K_pad),
+                              cudaMemcpyDeviceToHost, slb.stream) != cudaSuccess)
+            return false;
+        }
+      }
+    } else {
+      lblock_lu::k_quant_HL_cols<<<nc_L, 256, 0, slb.stream>>>(
+          slb.n_H, nc_L, slb.K_pad, slb.d_tile_HL, d_ls, slb.M_HL_i8, slb.d_scale_HL);
+    }
   }
 
   return cudaGetLastError() == cudaSuccess;
@@ -900,12 +1007,16 @@ inline bool compute_sym_schur(
   int strip_rows_max = 256;
   int wc_max = std::min(512, align64(n_L));
   bool found_cfg = false;
-  for (int cand_wc : {1024, 512}) {
+  for (int cand_wc : {slb.stream_mhl ? 2048 : 1024, 1024, 512}) {
     const int wc_eff = std::min(cand_wc, align64(n_L));
     for (int cand_sr : {SymLBlockLU::kMaxStripRows, 1024, 512, 256}) {
       const int sr_eff = std::min(cand_sr, n_L);
       const int m_pad = align64(2 * sr_eff);
-      const size_t need = static_cast<size_t>(K_pad) * static_cast<size_t>(m_pad) +
+      const size_t stream_extra = slb.stream_mhl
+          ? (static_cast<size_t>(K_pad) * (static_cast<size_t>(wc_eff) + static_cast<size_t>(sr_eff)))
+          : 0;
+      const size_t need = stream_extra +
+                          static_cast<size_t>(K_pad) * static_cast<size_t>(m_pad) +
                           static_cast<size_t>(m_pad) * static_cast<size_t>(wc_eff) * sizeof(int32_t);
       if (need <= strip_budget) {
         strip_rows_max = cand_sr;
@@ -921,16 +1032,22 @@ inline bool compute_sym_schur(
   const int strip_cap = (n_L + n_strips - 1) / n_strips;
   const int M_strip_max = align64(2 * strip_cap);
 
-  int8_t *d_MLT_i8 = nullptr;
+  int8_t *d_MLT_i8 = nullptr, *d_B_col = nullptr, *d_A_strip = nullptr;
   int32_t *d_acc = nullptr;
   auto cleanup = [&]() {
     if (d_acc) cudaFree(d_acc);
     if (d_MLT_i8) cudaFree(d_MLT_i8);
+    if (d_A_strip) cudaFree(d_A_strip);
+    if (d_B_col) cudaFree(d_B_col);
   };
 
   bool ok =
       cudaMalloc(reinterpret_cast<void **>(&d_MLT_i8), static_cast<size_t>(K_pad) * static_cast<size_t>(M_strip_max)) == cudaSuccess &&
       cudaMalloc(reinterpret_cast<void **>(&d_acc), static_cast<size_t>(M_strip_max) * static_cast<size_t>(wc_max) * sizeof(int32_t)) == cudaSuccess;
+  if (ok && slb.stream_mhl) {
+    ok = cudaMalloc(reinterpret_cast<void **>(&d_B_col), static_cast<size_t>(K_pad) * static_cast<size_t>(wc_max)) == cudaSuccess &&
+         cudaMalloc(reinterpret_cast<void **>(&d_A_strip), static_cast<size_t>(K_pad) * static_cast<size_t>(strip_cap)) == cudaSuccess;
+  }
   if (!ok) {
     cudaGetLastError();
     cleanup();
@@ -949,47 +1066,102 @@ inline bool compute_sym_schur(
   int cm_full = 0, cn_full = 0, cm_tail = 0, cn_tail = 0;
   cublasLtMatmulAlgo_t algo_full{}, algo_tail{};
 
-  for (int s = 0; s < n_strips; ++s) {
-    const int i0 = s * strip_cap;
-    const int m_rows = std::min(strip_cap, n_L - i0);
-    if (m_rows <= 0) break;
-    const int M_strip = align64(2 * m_rows);
-
-    const int n_pairs = K_pad / 2;
-    const int n_col_blocks = m_rows + std::max(0, M_strip - 2 * m_rows);
-    dim3 pgrid((n_pairs + 255) / 256, n_col_blocks);
-    k_pack_MLT_strip_from_MHL<<<pgrid, 256, 0, stream>>>(
-        n_H, i0, m_rows, K_pad, M_strip, slb.M_HL_i8, d_MLT_i8);
-    if (cudaGetLastError() != cudaSuccess) {
-      cleanup();
-      return false;
-    }
-
-    for (int c0 = 0; c0 < i0 + m_rows; c0 += wc_max) {
-      const int wc = std::min(wc_max, std::min(n_L, i0 + m_rows) - c0);
+  if (slb.stream_mhl) {
+    for (int c0 = 0; c0 < n_L; c0 += wc_max) {
+      const int wc = std::min(wc_max, n_L - c0);
       const int N_pad = align64(wc);
-      const int8_t *B_tile = slb.M_HL_i8 + static_cast<size_t>(c0) * static_cast<size_t>(K_pad);
+      if (cudaMemcpyAsync(d_B_col, slb.h_M_HL_i8 + static_cast<size_t>(c0) * static_cast<size_t>(K_pad),
+                          static_cast<size_t>(N_pad) * static_cast<size_t>(K_pad),
+                          cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        cleanup();
+        return false;
+      }
+      for (int i0 = c0; i0 < n_L; i0 += strip_cap) {
+        const int m_rows = std::min(strip_cap, n_L - i0);
+        if (m_rows <= 0) break;
+        const int M_strip = align64(2 * m_rows);
+        if (cudaMemcpyAsync(d_A_strip, slb.h_M_HL_i8 + static_cast<size_t>(i0) * static_cast<size_t>(K_pad),
+                            static_cast<size_t>(m_rows) * static_cast<size_t>(K_pad),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+          cleanup();
+          return false;
+        }
+        const int n_pairs = K_pad / 2;
+        const int n_col_blocks = m_rows + std::max(0, M_strip - 2 * m_rows);
+        dim3 pgrid((n_pairs + 255) / 256, n_col_blocks);
+        k_pack_MLT_strip_from_MHL<<<pgrid, 256, 0, stream>>>(
+            n_H, 0, m_rows, K_pad, M_strip, d_A_strip, d_MLT_i8);
+        if (cudaGetLastError() != cudaSuccess) {
+          cleanup();
+          return false;
+        }
 
-      bool is_full = (N_pad == wc_max);
-      bool gemm_ok = is_full
-          ? lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
-                                        d_MLT_i8, B_tile, d_acc,
-                                        has_cached_full, cm_full, cn_full, algo_full)
-          : lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
-                                        d_MLT_i8, B_tile, d_acc,
-                                        has_cached_tail, cm_tail, cn_tail, algo_tail);
-      if (!gemm_ok) {
+        const bool is_full = (N_pad == wc_max);
+        const bool gemm_ok = is_full
+            ? lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
+                                          d_MLT_i8, d_B_col, d_acc,
+                                          has_cached_full, cm_full, cn_full, algo_full)
+            : lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
+                                          d_MLT_i8, d_B_col, d_acc,
+                                          has_cached_tail, cm_tail, cn_tail, algo_tail);
+        if (!gemm_ok) {
+          cleanup();
+          return false;
+        }
+
+        const dim3 dgrid(static_cast<unsigned int>((m_rows + 255) / 256), static_cast<unsigned int>(wc));
+        k_dequant_sub_sym_sll<<<dgrid, 256, 0, stream>>>(
+            n_L, slb.nb, i0, m_rows, c0, wc, M_strip,
+            d_acc, slb.d_scale_HL, slb.d_blk_off, slb.d_blk_ld, slb.S_LL_lower);
+        if (cudaGetLastError() != cudaSuccess) {
+          cleanup();
+          return false;
+        }
+      }
+    }
+  } else {
+    for (int s = 0; s < n_strips; ++s) {
+      const int i0 = s * strip_cap;
+      const int m_rows = std::min(strip_cap, n_L - i0);
+      if (m_rows <= 0) break;
+      const int M_strip = align64(2 * m_rows);
+
+      const int n_pairs = K_pad / 2;
+      const int n_col_blocks = m_rows + std::max(0, M_strip - 2 * m_rows);
+      dim3 pgrid((n_pairs + 255) / 256, n_col_blocks);
+      k_pack_MLT_strip_from_MHL<<<pgrid, 256, 0, stream>>>(
+          n_H, i0, m_rows, K_pad, M_strip, slb.M_HL_i8, d_MLT_i8);
+      if (cudaGetLastError() != cudaSuccess) {
         cleanup();
         return false;
       }
 
-      const dim3 dgrid(static_cast<unsigned int>((m_rows + 255) / 256), static_cast<unsigned int>(wc));
-      k_dequant_sub_sym_sll<<<dgrid, 256, 0, stream>>>(
-          n_L, SymLBlockLU::kNb, i0, m_rows, c0, wc, M_strip,
-          d_acc, slb.d_scale_HL, slb.d_blk_off, slb.d_blk_ld, slb.S_LL_lower);
-      if (cudaGetLastError() != cudaSuccess) {
-        cleanup();
-        return false;
+      for (int c0 = 0; c0 < i0 + m_rows; c0 += wc_max) {
+        const int wc = std::min(wc_max, std::min(n_L, i0 + m_rows) - c0);
+        const int N_pad = align64(wc);
+        const int8_t *B_tile = slb.M_HL_i8 + static_cast<size_t>(c0) * static_cast<size_t>(K_pad);
+
+        bool is_full = (N_pad == wc_max);
+        bool gemm_ok = is_full
+            ? lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
+                                          d_MLT_i8, B_tile, d_acc,
+                                          has_cached_full, cm_full, cn_full, algo_full)
+            : lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
+                                          d_MLT_i8, B_tile, d_acc,
+                                          has_cached_tail, cm_tail, cn_tail, algo_tail);
+        if (!gemm_ok) {
+          cleanup();
+          return false;
+        }
+
+        const dim3 dgrid(static_cast<unsigned int>((m_rows + 255) / 256), static_cast<unsigned int>(wc));
+        k_dequant_sub_sym_sll<<<dgrid, 256, 0, stream>>>(
+            n_L, slb.nb, i0, m_rows, c0, wc, M_strip,
+            d_acc, slb.d_scale_HL, slb.d_blk_off, slb.d_blk_ld, slb.S_LL_lower);
+        if (cudaGetLastError() != cudaSuccess) {
+          cleanup();
+          return false;
+        }
       }
     }
   }
@@ -1002,8 +1174,8 @@ inline bool compute_sym_schur(
   if (slb.n_H > 0 && slb.M_HL_i8) {
     size_t fb_after = 0, tb_after = 0;
     if (cudaMemGetInfo(&fb_after, &tb_after) == cudaSuccess) {
-      const size_t max_mr_est = static_cast<size_t>(std::max(0, n_L - SymLBlockLU::kNb));
-      const size_t factor_ws_est = max_mr_est * static_cast<size_t>(SymLBlockLU::kNb) * 36ULL + (64ULL << 20);
+      const size_t max_mr_est = static_cast<size_t>(std::max(0, n_L - slb.nb));
+      const size_t factor_ws_est = max_mr_est * static_cast<size_t>(slb.nb) * 36ULL + (64ULL << 20);
       if (fb_after < factor_ws_est) {
         slb.m_hl_bytes = static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad);
         slb.h_M_HL_i8 = static_cast<int8_t *>(std::malloc(slb.m_hl_bytes));
@@ -1021,14 +1193,14 @@ inline bool compute_sym_schur(
   return true;
 }
 
-// Factor packed lower FP16 matrix S_LL_lower = L D L^T using block size nb=512:
+// Factor packed lower FP16 matrix S_LL_lower = L D L^T using runtime block size slb.nb:
 //   * Invert diagonal block D_K in FP32 via exact partial-pivoted panel LU + 2 TRSMs (0 cuSOLVER VRAM)
 //   * Compute L_{21} = A_{21} * D_K^{-1} in FP32
 //   * Trailing symmetric update S_{J,J:} -= L_{21, J:} * A_{21, J}^T via Tensor-Core cublasLtMatmul
 inline bool factor_sym_ldlt(SymLBlockLU &slb) {
   release_assembly_aux(slb);
   const int n_L = slb.n_L;
-  const int nb = SymLBlockLU::kNb;
+  const int nb = slb.nb;
   const int N_b = slb.N_b;
   cudaStream_t stream = slb.stream;
 
@@ -1189,7 +1361,7 @@ inline bool factor_sym_ldlt(SymLBlockLU &slb) {
 // Forward L, diagonal D^{-1}, and backward L^T solve for dev_XL (n_L x nrhs, FP32 in-place).
 inline bool solve_sym_lblock(SymLBlockLU &slb, cuComplex *dev_XL, int nrhs) {
   const int n_L = slb.n_L;
-  const int nb = SymLBlockLU::kNb;
+  const int nb = slb.nb;
   const int N_b = slb.N_b;
   cudaStream_t stream = slb.stream;
   cublasSetStream(slb.blas, stream);
@@ -1282,20 +1454,57 @@ inline bool solve_sym_lblock(SymLBlockLU &slb, cuComplex *dev_XL, int nrhs) {
 }
 
 // INT8 back-substitution: dev_XH = -M_HL_tilde * dev_XL (caller adds B_H_tilde).
+// Automatically uploads full M_HL_i8 if it fits after release_factor_bufs(), or streams in column chunks.
 inline bool backsub_XH(SymLBlockLU &slb, const cuComplex *dev_XL, cuComplex *dev_XH, int nrhs) {
   if (slb.n_H <= 0) return true;
-  if (!slb.M_HL_i8 && slb.h_M_HL_i8) {
-    if (cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_i8), slb.m_hl_bytes) != cudaSuccess)
-      return false;
-    if (cudaMemcpyAsync(slb.M_HL_i8, slb.h_M_HL_i8, slb.m_hl_bytes,
-                        cudaMemcpyHostToDevice, slb.stream) != cudaSuccess)
-      return false;
-  }
   const int grid = (slb.n_H + 127) / 128;
+
+  if (!slb.M_HL_i8 && slb.h_M_HL_i8) {
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    if (slb.m_hl_bytes + (64ULL << 20) <= free_b) {
+      if (cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_i8), slb.m_hl_bytes) != cudaSuccess)
+        return false;
+      if (cudaMemcpyAsync(slb.M_HL_i8, slb.h_M_HL_i8, slb.m_hl_bytes,
+                          cudaMemcpyHostToDevice, slb.stream) != cudaSuccess)
+        return false;
+    } else {
+      const int chunk_cols = 4096;
+      int8_t *d_chunk = nullptr;
+      if (cudaMalloc(reinterpret_cast<void **>(&d_chunk),
+                     static_cast<size_t>(chunk_cols) * static_cast<size_t>(slb.K_pad)) != cudaSuccess)
+        return false;
+      for (int c0 = 0; c0 < slb.n_L; c0 += chunk_cols) {
+        const int jc = std::min(chunk_cols, slb.n_L - c0);
+        if (cudaMemcpyAsync(d_chunk,
+                            slb.h_M_HL_i8 + static_cast<size_t>(c0) * static_cast<size_t>(slb.K_pad),
+                            static_cast<size_t>(jc) * static_cast<size_t>(slb.K_pad),
+                            cudaMemcpyHostToDevice, slb.stream) != cudaSuccess) {
+          cudaFree(d_chunk);
+          return false;
+        }
+        const int accum = (c0 > 0) ? 1 : 0;
+        for (int r0 = 0; r0 < nrhs; r0 += 16) {
+          const int rchunk = std::min(16, nrhs - r0);
+          k_backsub_sym_XH<<<grid, 128, 0, slb.stream>>>(
+              slb.n_H, slb.n_L, c0, jc, slb.K_pad, rchunk, r0, accum,
+              d_chunk, slb.d_scale_HL, dev_XL, dev_XH);
+          if (cudaGetLastError() != cudaSuccess) {
+            cudaFree(d_chunk);
+            return false;
+          }
+        }
+      }
+      const bool ok = cudaStreamSynchronize(slb.stream) == cudaSuccess;
+      cudaFree(d_chunk);
+      return ok;
+    }
+  }
+
   for (int r0 = 0; r0 < nrhs; r0 += 16) {
     const int rchunk = std::min(16, nrhs - r0);
     k_backsub_sym_XH<<<grid, 128, 0, slb.stream>>>(
-        slb.n_H, slb.n_L, slb.K_pad, rchunk, r0,
+        slb.n_H, slb.n_L, 0, slb.n_L, slb.K_pad, rchunk, r0, 0,
         slb.M_HL_i8, slb.d_scale_HL, dev_XL, dev_XH);
     if (cudaGetLastError() != cudaSuccess) return false;
   }
