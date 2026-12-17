@@ -146,7 +146,7 @@ MSSPEC_V2_GPU_METHOD=lblock_fp16_int8 \
 ```
 
 Available values for `MSSPEC_V2_GPU_METHOD`:
-- **`sym_lblock_fp16_int8`** — Highest 4 GiB cluster capacity and lowest VRAM: Lean-4-certified complex-symmetric optical reciprocity gauge ($\widetilde{\mathbf{M}}^{\mathsf{T}}=\widetilde{\mathbf{M}}$) + packed lower block-column FP16/INT8 $LDL^{\mathsf{T}}$ (`2.92–3.44x` less VRAM vs `fp16_lu`, reaches `n = 45,980` Cu(111) inside `3,015 MiB` free VRAM on an idle 4 GiB RTX A500, `max|d| <= 0.25%` across `50–300 eV`, Pendry `R_P <= 1.33e-5`).
+- **`sym_lblock_fp16_int8`** — Highest 4 GiB cluster capacity and lowest VRAM: Lean-4-certified complex-symmetric optical reciprocity gauge ($\widetilde{\mathbf{M}}^{\mathsf{T}}=\widetilde{\mathbf{M}}$) + packed lower block-column FP16/INT8 $LDL^{\mathsf{T}}$ (`2.92–3.44x` less VRAM vs `fp16_lu`, adaptive Schur strips + host-RAM `M_HL_i8` offload before factoring reaches `n = 51,909` Cu(111) inside `3,015 MiB` free VRAM on an idle 4 GiB RTX A500, `max|d| <= 0.25%` across `50–300 eV`, Pendry `R_P <= 1.33e-5`).
 - **`sym_fp16_ldlt`** — Full-matrix complex-symmetric packed lower FP16 $LDL^{\mathsf{T}}$ ($\tau_\ell = 0$, zero INT8 truncation).
 - **`lblock_fp16_int8`** — Unsymmetric $\ell$-partitioned 2×2 block FP16/INT8 LU (`MSSPEC_V2_LBLOCK_TAU` defaults to `2.5e-2`; set `0` to fall back to uniform FP16 storage).
 - **`fp16_lu`** — Uniform FP16-storage blocked LU (`4n^2` bytes) without refinement.
@@ -192,6 +192,6 @@ See [`examples/README.md`](examples/README.md) for the full RTX A500 reference t
 - **Runtime exit code `3` with `MSSPEC_V2_GPU_FAILED magma_not_compiled`:**  
   Your build used `NO_MAGMA=1`, so `magma_*` methods are disabled. Use `lblock_fp16_int8`, `fp16_lu`, `fp16_lu_refined`, or `cusolver_*`, or rebuild without `NO_MAGMA=1`.
 - **Runtime exit code `3` with `half_lu_alloc:cudaErrorMemoryAllocation` or `lblock_compute_schur`:**  
-  The cluster exceeded free GPU VRAM for that method. Switch from `cusolver_*` to `fp16_lu`, from `fp16_lu` to `lblock_fp16_int8`, or to `sym_lblock_fp16_int8` (which fits up to `n = 45,980` on a 4 GiB GPU).
+  The cluster exceeded free GPU VRAM for that method. Switch from `cusolver_*` to `fp16_lu`, from `fp16_lu` to `lblock_fp16_int8`, or to `sym_lblock_fp16_int8` (which fits up to `n = 51,909` on a 4 GiB GPU).
 - **Important compiler / cluster scope note:**  
   Only the **`inversion`** algorithm (`_phd_mi_noso_nosp_nosym.so`: no spin-orbit, no spin polarization, no symmetry) is GPU-accelerated in this release.

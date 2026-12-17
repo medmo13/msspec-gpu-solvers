@@ -490,7 +490,9 @@ struct SymLBlockLU {
 
   // Core matrix buffers:
   __half2 *S_LL_lower = nullptr;   // packed lower block-column FP16 (~0.5 n_L^2 * 4B)
-  int8_t *M_HL_i8 = nullptr;       // K_pad x n_L_pad INT8 (kept through backsub when n_H > 0)
+  int8_t *M_HL_i8 = nullptr;       // K_pad x n_L_pad INT8 (offloaded to host before factor when needed)
+  int8_t *h_M_HL_i8 = nullptr;     // optional host backup when freed before factor_sym_ldlt
+  size_t m_hl_bytes = 0;           // byte size of M_HL_i8
   float *d_scale_HL = nullptr;     // n_L_pad floats
 
   // Factorization & solve buffers (allocated in factor_sym_ldlt, kept through solve):
@@ -537,6 +539,7 @@ inline void release(SymLBlockLU &slb) {
   release_assembly_aux(slb);
   release_factor_bufs(slb);
   if (slb.M_HL_i8) cudaFree(slb.M_HL_i8);
+  if (slb.h_M_HL_i8) std::free(slb.h_M_HL_i8);
   if (slb.d_scale_HL) cudaFree(slb.d_scale_HL);
   if (slb.owns_lt && slb.lt) cublasLtDestroy(slb.lt);
   slb = SymLBlockLU{};
@@ -891,11 +894,32 @@ inline bool compute_sym_schur(
   const int K_pad = slb.K_pad;
   cudaStream_t stream = slb.stream;
 
-  const int strip_rows_max = std::min(SymLBlockLU::kMaxStripRows, n_L);
+  size_t free_b = 0, total_b = 0;
+  cudaMemGetInfo(&free_b, &total_b);
+  const size_t strip_budget = (free_b > (64ULL << 20)) ? (free_b * 7ULL) / 10ULL : (32ULL << 20);
+  int strip_rows_max = 256;
+  int wc_max = std::min(512, align64(n_L));
+  bool found_cfg = false;
+  for (int cand_wc : {1024, 512}) {
+    const int wc_eff = std::min(cand_wc, align64(n_L));
+    for (int cand_sr : {SymLBlockLU::kMaxStripRows, 1024, 512, 256}) {
+      const int sr_eff = std::min(cand_sr, n_L);
+      const int m_pad = align64(2 * sr_eff);
+      const size_t need = static_cast<size_t>(K_pad) * static_cast<size_t>(m_pad) +
+                          static_cast<size_t>(m_pad) * static_cast<size_t>(wc_eff) * sizeof(int32_t);
+      if (need <= strip_budget) {
+        strip_rows_max = cand_sr;
+        wc_max = wc_eff;
+        found_cfg = true;
+        break;
+      }
+    }
+    if (found_cfg) break;
+  }
+
   const int n_strips = (n_L + strip_rows_max - 1) / strip_rows_max;
   const int strip_cap = (n_L + n_strips - 1) / n_strips;
   const int M_strip_max = align64(2 * strip_cap);
-  const int wc_max = std::min(1024, align64(n_L));
 
   int8_t *d_MLT_i8 = nullptr;
   int32_t *d_acc = nullptr;
@@ -972,7 +996,29 @@ inline bool compute_sym_schur(
 
   const cudaError_t sync_err = cudaStreamSynchronize(stream);
   cleanup();
-  return sync_err == cudaSuccess;
+  if (sync_err != cudaSuccess) return false;
+
+  // Offload M_HL_i8 to host RAM when remaining VRAM cannot hold factor_sym_ldlt (~36 * n_L * nb + 64 MiB).
+  if (slb.n_H > 0 && slb.M_HL_i8) {
+    size_t fb_after = 0, tb_after = 0;
+    if (cudaMemGetInfo(&fb_after, &tb_after) == cudaSuccess) {
+      const size_t max_mr_est = static_cast<size_t>(std::max(0, n_L - SymLBlockLU::kNb));
+      const size_t factor_ws_est = max_mr_est * static_cast<size_t>(SymLBlockLU::kNb) * 36ULL + (64ULL << 20);
+      if (fb_after < factor_ws_est) {
+        slb.m_hl_bytes = static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad);
+        slb.h_M_HL_i8 = static_cast<int8_t *>(std::malloc(slb.m_hl_bytes));
+        if (!slb.h_M_HL_i8) return false;
+        if (cudaMemcpy(slb.h_M_HL_i8, slb.M_HL_i8, slb.m_hl_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+          std::free(slb.h_M_HL_i8);
+          slb.h_M_HL_i8 = nullptr;
+          return false;
+        }
+        cudaFree(slb.M_HL_i8);
+        slb.M_HL_i8 = nullptr;
+      }
+    }
+  }
+  return true;
 }
 
 // Factor packed lower FP16 matrix S_LL_lower = L D L^T using block size nb=512:
@@ -1238,6 +1284,13 @@ inline bool solve_sym_lblock(SymLBlockLU &slb, cuComplex *dev_XL, int nrhs) {
 // INT8 back-substitution: dev_XH = -M_HL_tilde * dev_XL (caller adds B_H_tilde).
 inline bool backsub_XH(SymLBlockLU &slb, const cuComplex *dev_XL, cuComplex *dev_XH, int nrhs) {
   if (slb.n_H <= 0) return true;
+  if (!slb.M_HL_i8 && slb.h_M_HL_i8) {
+    if (cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_i8), slb.m_hl_bytes) != cudaSuccess)
+      return false;
+    if (cudaMemcpyAsync(slb.M_HL_i8, slb.h_M_HL_i8, slb.m_hl_bytes,
+                        cudaMemcpyHostToDevice, slb.stream) != cudaSuccess)
+      return false;
+  }
   const int grid = (slb.n_H + 127) / 128;
   for (int r0 = 0; r0 < nrhs; r0 += 16) {
     const int rchunk = std::min(16, nrhs - r0);
