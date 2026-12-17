@@ -53,6 +53,15 @@ F_PHAGEN="$OUT/msspec_python3/src/msspec/phagen/fortran"
 F_SPEC="$OUT/msspec_python3/src/msspec/spec/fortran"
 MK="$F_SPEC/phd_mi_noso_nosp_nosym.mk"
 
+echo "[2b/5] install fast PHAGEN (OpenMP + CUDA Smart Auto)"
+cp "$REPO/patches/fast_phagen/phagen_fast.cpp" "$F_PHAGEN/"
+cp "$REPO/patches/fast_phagen/phagen_gpu_api.h" "$F_PHAGEN/"
+cp "$REPO/patches/fast_phagen/phagen_gpu_stub.cpp" "$F_PHAGEN/"
+cp "$REPO/patches/fast_phagen/Makefile" "$F_PHAGEN/"
+mkdir -p "$F_PHAGEN/gpu"
+cp "$REPO/patches/fast_phagen/gpu/phagen_gpu.cu" "$F_PHAGEN/gpu/"
+patch -p1 -d "$OUT" < "$REPO/patches/fast_phagen/phagen_scf_hook.patch"
+
 echo "[3/5] point the copied spec Makefile at this repository and at nvcc"
 sed -i \
     -e "s|\.\./\.\./\.\./\.\./\.\./\.\./src/solver/|$REPO/src/solver/|g" \
@@ -77,7 +86,7 @@ for pattern in \
 done
 
 echo "[4/5] build phagen and spec Fortran modules (make all)"
-make -C "$F_PHAGEN" all PYTHON=python3 NO_VENV=1 BUILDDIR="$F_PHAGEN/build" VERBOSE=1
+make -C "$F_PHAGEN" all PYTHON=python3 NO_VENV=1 CUDA=1 NVCC="$NVCC" CUDA_LIBDIR="$CUDA_HOME/lib64" BUILDDIR="$F_PHAGEN/build" VERBOSE=1
 make -C "$F_SPEC" all PYTHON=python3 NO_VENV=1 BUILDDIR="$F_SPEC/build" VERBOSE=1
 
 echo "[5/5] check the GPU solver symbols in the module"

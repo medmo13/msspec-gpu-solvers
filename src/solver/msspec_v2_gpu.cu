@@ -117,6 +117,8 @@ static char v2_init_what[120] = "";
 static pthread_t v2_init_thread;
 static cudaStream_t v2_stream = NULL;
 static cublasHandle_t v2_blas = NULL;
+static cudaStream_t v2_stream_panel = NULL;
+static cublasHandle_t v2_blas_panel = NULL;
 static cublasLtHandle_t v2_lt = NULL;
 static cusolverDnHandle_t v2_solver = NULL;
 static int v2_use_magma = 0;
@@ -292,6 +294,12 @@ static int v2_init_gpu(void) {
   if (cublasCreate(&v2_blas) != CUBLAS_STATUS_SUCCESS ||
       cublasSetStream(v2_blas, v2_stream) != CUBLAS_STATUS_SUCCESS) {
     snprintf(v2_init_what, sizeof v2_init_what, "init:cublas");
+    return 1;
+  }
+  if (cudaStreamCreateWithFlags(&v2_stream_panel, cudaStreamNonBlocking) != cudaSuccess ||
+      cublasCreate(&v2_blas_panel) != CUBLAS_STATUS_SUCCESS ||
+      cublasSetStream(v2_blas_panel, v2_stream_panel) != CUBLAS_STATUS_SUCCESS) {
+    snprintf(v2_init_what, sizeof v2_init_what, "init:cublas_panel");
     return 1;
   }
   if (cublasLtCreate(&v2_lt) != CUBLAS_STATUS_SUCCESS) {
@@ -747,7 +755,8 @@ extern "C" void msspec_v2_gpu_begin_(
     bool slb_act = false;
     if (!sym_lblock_lu::init(v2_sym_lb, v2_n, v2_maxlocal, sym_tau,
                              row_atom, row_l, row_m, row_gntcol, row_tlk,
-                             v2_stream, v2_blas, v2_lt, slb_act))
+                             v2_stream, v2_blas, v2_lt, slb_act,
+                             v2_stream_panel, v2_blas_panel))
       v2_fail("sym_lblock_lu_init", v2_n);
     if (slb_act) {
       v2_sym_lblock_active = 1;

@@ -1,0 +1,202 @@
+--- a/msspec_python3/src/msspec/phagen/fortran/phagen_2.2_dp/phagen_scf_2.2_dp.f	2026-12-17 17:34:19.985997279 +0100
++++ b/msspec_python3/src/msspec/phagen/fortran/phagen_2.2_dp/phagen_scf_2.2_dp.f	2026-12-17 17:34:19.992630405 +0100
+@@ -128,6 +128,11 @@
+ C
+       INCLUDE 'msxas3.inc'
+       INCLUDE 'msxasc3.inc'
++      INTEGER IFAST_HANDLED
++C
++      IFAST_HANDLED = 0
++      CALL PHAGEN_FAST_TRY(IFAST_HANDLED)
++      IF (IFAST_HANDLED .EQ. 1) RETURN
+ C
+ C.. Constants
+ C
+@@ -23864,4 +23869,186 @@
+ c
+ c---------------------------------
+ c
+-    
++      SUBROUTINE PHAGEN_F_CALC_EDGE(IZ_ABS, IHOLE_IDX, CIP_OUT)
++      IMPLICIT REAL*8 (A-H,O-Z)
++      INCLUDE 'msxas3.inc'
++      INCLUDE 'msxasc3.inc'
++      INTEGER IZ_ABS, IHOLE_IDX
++      DOUBLE PRECISION CIP_OUT
++      LOGICAL U11_OPEN
++      CIP_OUT = 0.0D0
++      IF (IZ_ABS .LE. 0) RETURN
++      NZ(1) = IZ_ABS
++      IF (IHOLE_IDX .EQ. 1) THEN
++        EDGE = 'k '
++      ELSE IF (IHOLE_IDX .EQ. 2) THEN
++        EDGE = 'l1'
++      ELSE IF (IHOLE_IDX .EQ. 3) THEN
++        EDGE = 'l2'
++      ELSE IF (IHOLE_IDX .EQ. 4) THEN
++        EDGE = 'l3'
++      ELSE IF (IHOLE_IDX .EQ. 5) THEN
++        EDGE = 'm1'
++      ELSE IF (IHOLE_IDX .EQ. 6) THEN
++        EDGE = 'm2'
++      ELSE IF (IHOLE_IDX .EQ. 7) THEN
++        EDGE = 'm3'
++      ELSE IF (IHOLE_IDX .EQ. 8) THEN
++        EDGE = 'm4'
++      ELSE IF (IHOLE_IDX .EQ. 9) THEN
++        EDGE = 'm5'
++      ELSE IF (IHOLE_IDX .EQ. 11) THEN
++        EDGE = 'n2'
++      ELSE IF (IHOLE_IDX .EQ. 12) THEN
++        EDGE = 'n3'
++      ELSE IF (IHOLE_IDX .EQ. 13) THEN
++        EDGE = 'n4'
++      ELSE IF (IHOLE_IDX .EQ. 14) THEN
++        EDGE = 'n5'
++      ELSE IF (IHOLE_IDX .EQ. 15) THEN
++        EDGE = 'n6'
++      ELSE IF (IHOLE_IDX .EQ. 16) THEN
++        EDGE = 'n7'
++      ELSE
++        RETURN
++      END IF
++      INQUIRE(UNIT=11, OPENED=U11_OPEN)
++      IF (.NOT. U11_OPEN) THEN
++        OPEN(UNIT=11, STATUS='SCRATCH')
++      END IF
++      CALL CALC_EDGE(CIP_OUT)
++      IF (.NOT. U11_OPEN) CLOSE(11)
++      RETURN
++      END
++c
++      SUBROUTINE PHAGEN_F_ATOM_RHO(IZ, IHOLE, XION, R_HS, RHO0_HS)
++      IMPLICIT REAL*8 (A-H,O-Z)
++      INTEGER IZ, IHOLE, I
++      DOUBLE PRECISION XION, R_HS(440), RHO0_HS(440)
++      LOGICAL U11_OPEN, U66_OPEN
++      DO I = 1, 440
++        RHO0_HS(I) = 0.0D0
++      END DO
++      IF (IZ .LE. 0) RETURN
++      INQUIRE(UNIT=11, OPENED=U11_OPEN)
++      INQUIRE(UNIT=66, OPENED=U66_OPEN)
++      IF (.NOT. U11_OPEN) THEN
++        OPEN(UNIT=11, STATUS='SCRATCH')
++      END IF
++      IF (.NOT. U66_OPEN) THEN
++        OPEN(UNIT=66, STATUS='SCRATCH')
++      END IF
++      CALL ATOM_SUB(IZ, IHOLE, R_HS, RHO0_HS, 0, 0, XION)
++      IF (.NOT. U11_OPEN) CLOSE(11)
++      IF (.NOT. U66_OPEN) CLOSE(66)
++      RETURN
++      END
++c
++      SUBROUTINE PHAGEN_F_COREWF(IZ, IRAD, KMXN, RXD, CWFX, ES)
++      IMPLICIT REAL*8 (A-H,O-Z)
++      INTEGER IZ, IRAD, KMXN, I
++      DOUBLE PRECISION RXD(KMXN), CWFX(KMXN), ES, XION
++      LOGICAL U11_OPEN
++      ES = 0.0D0
++      DO I = 1, KMXN
++        CWFX(I) = 0.0D0
++      END DO
++      IF (IZ .LE. 0 .OR. IRAD .LE. 0) RETURN
++      XION = 0.0D0
++      INQUIRE(UNIT=11, OPENED=U11_OPEN)
++      IF (.NOT. U11_OPEN) THEN
++        OPEN(UNIT=11, STATUS='SCRATCH')
++      END IF
++      CALL GET_INTRP_CORE(IZ, 0, IRAD, XION, CWFX, RXD, KMXN, ES)
++      IF (.NOT. U11_OPEN) CLOSE(11)
++      RETURN
++      END
++c
++      SUBROUTINE PHAGEN_F_SCALE_CENTER(N, IS_ANGS, NOPROTO_I, ABS_IDX,
++     &  NZ, ZW, X, Y, Z, XOSP, YOSP, ZOSP)
++      IMPLICIT REAL*8 (A-H,O-Z)
++      INTEGER N, IS_ANGS, NOPROTO_I, ABS_IDX, NZ(N), I
++      DOUBLE PRECISION ZW(N), X(N), Y(N), Z(N), XOSP, YOSP, ZOSP
++      DOUBLE PRECISION ANTOAU, THR, XR, YR, ZR, WR, XO, YO, ZO, WT
++      ANTOAU = 0.52917721067D0
++      THR = 0.001D0
++      IF (IS_ANGS .NE. 0) THEN
++        DO I = 1, N
++          X(I) = X(I) / ANTOAU
++          Y(I) = Y(I) / ANTOAU
++          Z(I) = Z(I) / ANTOAU
++        END DO
++      END IF
++      XR = 0.0D0
++      YR = 0.0D0
++      ZR = 0.0D0
++      WR = 0.0D0
++      DO I = 1, N
++        ZW(I) = DFLOAT(NZ(I))
++        XR = XR + ZW(I) * X(I)
++        YR = YR + ZW(I) * Y(I)
++        ZR = ZR + ZW(I) * Z(I)
++        WR = WR + ZW(I)
++      END DO
++      IF (WR .GT. 0.0D0) THEN
++        XR = XR / WR
++        YR = YR / WR
++        ZR = ZR / WR
++      END IF
++      IF (DABS(XR) .LT. THR) XR = 0.0D0
++      IF (DABS(YR) .LT. THR) YR = 0.0D0
++      IF (DABS(ZR) .LT. THR) ZR = 0.0D0
++      IF (ABS_IDX .GE. 1 .AND. ABS_IDX .LE. N) THEN
++        ZW(ABS_IDX) = ZW(ABS_IDX) + 5.0D0
++      END IF
++      XO = 0.0D0
++      YO = 0.0D0
++      ZO = 0.0D0
++      WT = 0.0D0
++      DO I = 1, N
++        XO = XO + ZW(I) * X(I)
++        YO = YO + ZW(I) * Y(I)
++        ZO = ZO + ZW(I) * Z(I)
++        WT = WT + ZW(I)
++      END DO
++      IF (WT .GT. 0.0D0) THEN
++        XO = XO / WT
++        YO = YO / WT
++        ZO = ZO / WT
++      END IF
++      IF (NOPROTO_I .EQ. 0) THEN
++        IF (DABS(XO) .LT. THR) XO = 0.0D0
++        IF (DABS(YO) .LT. THR) YO = 0.0D0
++        IF (DABS(ZO) .LT. THR) ZO = 0.0D0
++      END IF
++      XOSP = XR - XO
++      YOSP = YR - YO
++      ZOSP = ZR - ZO
++      DO I = 1, N
++        X(I) = X(I) - XO
++        Y(I) = Y(I) - YO
++        Z(I) = Z(I) - ZO
++        IF (NOPROTO_I .EQ. 0) THEN
++          IF (DABS(X(I)) .LT. THR) X(I) = 0.0D0
++          IF (DABS(Y(I)) .LT. THR) Y(I) = 0.0D0
++          IF (DABS(Z(I)) .LT. THR) Z(I) = 0.0D0
++        END IF
++      END DO
++      RETURN
++      END
++c
++      SUBROUTINE PHAGEN_F_CAND_DISTS(X0, Y0, Z0, NC,
++     &  CX, CY, CZ, DOUT)
++      IMPLICIT REAL*8 (A-H,O-Z)
++      INTEGER NC, K
++      DOUBLE PRECISION X0, Y0, Z0, CX(NC), CY(NC), CZ(NC), DOUT(NC)
++      DOUBLE PRECISION D2
++      DO K = 1, NC
++        D2 = (CX(K) - X0) * (CX(K) - X0)
++        D2 = D2 + (CY(K) - Y0) * (CY(K) - Y0)
++        D2 = D2 + (CZ(K) - Z0) * (CZ(K) - Z0)
++        DOUT(K) = DSQRT(D2)
++      END DO
++      RETURN
++      END
++c

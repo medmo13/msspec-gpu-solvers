@@ -451,4 +451,29 @@ theorem streamed_sym_gpu_storage_strictly_less (nL nH : Nat) (hL : nL > 0) (hH :
     dsimp only [mStreamed]
     omega
 
+/-- Theorem 7: Dual-stream look-ahead hazard-freedom in blocked `LDL^T`:
+At elimination step `K`, panel block `K+1` occupies indices `i` with `(K+1)*nb ≤ i < (K+2)*nb`,
+while trailing block columns `J ≥ K+2` occupy indices `j ≥ (K+2)*nb`. Hence every index in
+panel `K+1` is strictly disjoint from every trailing column `J ≥ K+2` (`i < j` and `i ≠ j`),
+so executing `(D_{K+1}^{-1}, L_{21}^{(K+1)})` on `stream_panel` concurrently with trailing
+`J ≥ K+2` updates on `stream_tc` has zero RAW/WAR data race. -/
+theorem lookahead_panel_disjoint_exact (nb K i j : Nat) (hnb : nb > 0)
+    (hi : (K + 1) * nb ≤ i ∧ i < (K + 2) * nb)
+    (hj : (K + 2) * nb ≤ j) :
+    i < j ∧ i ≠ j ∧ i / nb = K + 1 ∧ K + 2 ≤ j / nb := by
+  have hij : i < j := Nat.lt_of_lt_of_le hi.2 hj
+  have hne : i ≠ j := Nat.ne_of_lt hij
+  have h_div_i : i / nb = K + 1 := by
+    have hlo : (K + 1) * nb ≤ i := hi.1
+    have hhi : i < (K + 1 + 1) * nb := by
+      have : K + 2 = (K + 1) + 1 := by omega
+      rw [← this]; exact hi.2
+    have hd1 : K + 1 ≤ i / nb := (Nat.le_div_iff_mul_le hnb).mpr hlo
+    have hd2 : i / nb < K + 2 := (Nat.div_lt_iff_lt_mul hnb).mpr (by
+      have : (K + 2) * nb = (K + 1 + 1) * nb := by rw [show K + 2 = K + 1 + 1 by omega]
+      exact hi.2)
+    omega
+  have h_div_j : K + 2 ≤ j / nb := (Nat.le_div_iff_mul_le hnb).mpr hj
+  exact ⟨hij, hne, h_div_i, h_div_j⟩
+
 end ReciprocityGauge

@@ -1,4 +1,4 @@
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/iodata_gui.py b/msspec_python3/src/msspec/iodata_gui.py
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/iodata_gui.py b/msspec_python3/src/msspec/iodata_gui.py
 --- a/msspec_python3/src/msspec/iodata_gui.py	1970-01-01 00:00:00.000000000 +0000
 +++ b/msspec_python3/src/msspec/iodata_gui.py	2026-11-18 20:43:14.552828025 +0100
 @@ -0,0 +1,461 @@
@@ -463,7 +463,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +
 +    def on_page_changed(self, event):
 +        self.update_statusbar()
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/iodata.py b/msspec_python3/src/msspec/iodata.py
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/iodata.py b/msspec_python3/src/msspec/iodata.py
 --- a/msspec_python3/src/msspec/iodata.py	2025-02-26 13:07:29.000000000 +0100
 +++ b/msspec_python3/src/msspec/iodata.py	2026-11-18 20:43:29.729444189 +0100
 @@ -70,34 +70,45 @@
@@ -1041,7 +1041,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
  if __name__ == "__main__":
      if False:
          data = Data('all my data')
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/axb_mat_ms_la.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/axb_mat_ms_la.f
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/axb_mat_ms_la.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/axb_mat_ms_la.f
 --- a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/axb_mat_ms_la.f	2025-02-26 13:07:29.000000000 +0100
 +++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/axb_mat_ms_la.f	2026-11-18 21:54:10.054734636 +0100
 @@ -29,17 +29,66 @@
@@ -1194,7 +1194,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
        RETURN
  C
        END
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main.f
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main.f
 --- a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main.f	2025-02-26 13:07:29.000000000 +0100
 +++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main.f	2026-11-18 19:26:16.641004700 +0100
 @@ -10,6 +10,7 @@
@@ -1212,7 +1212,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +        CALL V2PT_WRITE()
  
        END SUBROUTINE RUN
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main_phd_ns_mi.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main_phd_ns_mi.f
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main_phd_ns_mi.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main_phd_ns_mi.f
 --- a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main_phd_ns_mi.f	2025-02-26 13:07:29.000000000 +0100
 +++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/main_phd_ns_mi.f	2026-11-18 19:26:16.620004540 +0100
 @@ -1293,7 +1293,9 @@
@@ -1225,7 +1225,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
            ELSE
  c            CALL TREAT_XAS(ISOM,NFICHLEC,NP)
            ENDIF   
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phase_timer.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phase_timer.f
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phase_timer.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phase_timer.f
 --- a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phase_timer.f	1970-01-01 00:00:00.000000000 +0000
 +++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phase_timer.f	2026-11-18 19:25:37.686707013 +0100
 @@ -0,0 +1,73 @@
@@ -1302,18 +1302,442 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +      CLOSE(IU)
 +      RETURN
 +      END
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phddif_mi.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phddif_mi.f
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phddif_mi.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phddif_mi.f
 --- a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phddif_mi.f	2025-02-26 13:07:29.000000000 +0100
-+++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phddif_mi.f	2026-11-18 19:26:16.602004402 +0100
-@@ -355,6 +355,7 @@
++++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phddif_mi.f	2026-12-17 17:47:17.242953796 +0100
+@@ -59,7 +59,18 @@
+       COMPLEX SJDIR_1,SJDIR_2,SJDIF_1,SJDIF_2
+       COMPLEX RHOK(NE_M,NATM,0:18,5,NSPIN2_M),RD
+       COMPLEX SLJDIF,ATT_M,MLIL0(2,-LI_M:LI_M,6),SLF_1,SLF_2
+-      COMPLEX SL0DIF,SMJDIF
++      COMPLEX SL0DIF,SMJDIF,C_SUM,SLF_VAL,WJ_CUR
++C
++      INTEGER LMMAX,NLM_MAX,NLME,NLF_ACT,N_SCAT,JS,KK_ACT,IL_H
++      INTEGER L_H,M_H,INDH,NLMJ,NDIR_CAP,II_LF,II_MF
++      INTEGER, ALLOCATABLE :: INDF_ACT(:),K_OF_INDF(:)
++      INTEGER, ALLOCATABLE :: SCAT_TYP(:),SCAT_JATL(:)
++      REAL, ALLOCATABLE :: XOJ_S(:),YOJ_S(:),ZOJ_S(:),ROJ_S(:)
++      REAL, ALLOCATABLE :: ZSURFJ_S(:),CTROIS1_S(:)
++      REAL ATTSE_INIT,ATTSJ_CUR
++      COMPLEX, ALLOCATABLE :: TAU_EM(:,:),TAU_SCAT(:,:,:)
++      COMPLEX, ALLOCATABLE :: C_LM(:,:),W_S(:),F_AMP(:,:)
++      COMPLEX, ALLOCATABLE :: YLM_FLAT(:,:),ATTSE_DIR(:)
+ C
+       DIMENSION VAL(NATCLU_M),NATYP(NATM),DIRPOL(3,2)
+       DIMENSION EMET(3),R_L(9),COORD(3,NATCLU_M)
+@@ -167,7 +178,9 @@
+       ZEROC=(0.,0.)
+       NSCAT=NATCLU-1
+       ATTSE=1.
++      ATTSE_INIT=1.
+       ATTSJ=1.
++      NDIR_CAP=0
+       ZSURF=VAL(1)
+ C
+       IF((ISOM.EQ.0).OR.(JFICH.EQ.1)) THEN
+@@ -355,6 +368,114 @@
          IF(I_TEST.EQ.2) GOTO 666
          CALL INV_MAT_MS(JE,TAU)
   666    CONTINUE
 +           CALL V2PT_START(3)
++C
++C   Lean-4-verified factorization setup (once per energy JE)
++C
++           LMMAX=0
++           DO JTYP=1,N_PROT
++             IF(LMAX(JTYP,JE).GT.LMMAX) LMMAX=LMAX(JTYP,JE)
++           ENDDO
++           NLM_MAX=(LMMAX+1)*(LMMAX+1)
++           LME=LMAX(1,JE)
++           NLME=(LME+1)*(LME+1)
++           IF(ALLOCATED(K_OF_INDF)) DEALLOCATE(K_OF_INDF)
++           ALLOCATE(K_OF_INDF(LINFMAX))
++           K_OF_INDF=0
++           NLF_ACT=0
++           DO II_LF=LF1,LF2,ISTEP_LF
++             ILF=II_LF*II_LF+II_LF+1
++             DO II_MF=-II_LF,II_LF
++               IF((II_MF.GE.-LI-1).AND.(II_MF.LE.LI+1)) THEN
++                 IF((INITL.NE.0).OR.(ABS(II_MF).LE.LI)) THEN
++                   NLF_ACT=NLF_ACT+1
++                   K_OF_INDF(ILF+II_MF)=NLF_ACT
++                 ENDIF
++               ENDIF
++             ENDDO
++           ENDDO
++           IF(NLF_ACT.LT.1) NLF_ACT=1
++           IF(ALLOCATED(INDF_ACT)) DEALLOCATE(INDF_ACT)
++           ALLOCATE(INDF_ACT(NLF_ACT))
++           INDF_ACT=1
++           DO II_LF=LF1,LF2,ISTEP_LF
++             ILF=II_LF*II_LF+II_LF+1
++             DO II_MF=-II_LF,II_LF
++               IF(K_OF_INDF(ILF+II_MF).GT.0) THEN
++                 INDF_ACT(K_OF_INDF(ILF+II_MF))=ILF+II_MF
++               ENDIF
++             ENDDO
++           ENDDO
++           N_SCAT=0
++           DO JTYP=2,N_PROT
++             N_SCAT=N_SCAT+NATYP(JTYP)
++           ENDDO
++           IF(ALLOCATED(TAU_EM)) DEALLOCATE(TAU_EM)
++           IF(ALLOCATED(C_LM)) DEALLOCATE(C_LM)
++           ALLOCATE(TAU_EM(NLME,NLF_ACT),C_LM(NLM_MAX,NLF_ACT))
++           IF(I_TEST.NE.2) THEN
++             DO KK_ACT=1,NLF_ACT
++               INDF=INDF_ACT(KK_ACT)
++               DO INDH=1,NLME
++                 TAU_EM(INDH,KK_ACT)=TAU(INDH,INDF,1)
++               ENDDO
++             ENDDO
++           ELSE
++             TAU_EM=ZEROC
++           ENDIF
++           IF(ALLOCATED(TAU_SCAT)) DEALLOCATE(TAU_SCAT)
++           IF(ALLOCATED(W_S)) DEALLOCATE(W_S)
++           IF(ALLOCATED(XOJ_S)) DEALLOCATE(XOJ_S)
++           IF(ALLOCATED(YOJ_S)) DEALLOCATE(YOJ_S)
++           IF(ALLOCATED(ZOJ_S)) DEALLOCATE(ZOJ_S)
++           IF(ALLOCATED(ROJ_S)) DEALLOCATE(ROJ_S)
++           IF(ALLOCATED(ZSURFJ_S)) DEALLOCATE(ZSURFJ_S)
++           IF(ALLOCATED(CTROIS1_S)) DEALLOCATE(CTROIS1_S)
++           IF(ALLOCATED(SCAT_TYP)) DEALLOCATE(SCAT_TYP)
++           IF(ALLOCATED(SCAT_JATL)) DEALLOCATE(SCAT_JATL)
++           IF(N_SCAT.GT.0) THEN
++             ALLOCATE(TAU_SCAT(NLM_MAX,NLF_ACT,N_SCAT),W_S(N_SCAT))
++             ALLOCATE(XOJ_S(N_SCAT),YOJ_S(N_SCAT),ZOJ_S(N_SCAT))
++             ALLOCATE(ROJ_S(N_SCAT),ZSURFJ_S(N_SCAT),CTROIS1_S(N_SCAT))
++             ALLOCATE(SCAT_TYP(N_SCAT),SCAT_JATL(N_SCAT))
++             TAU_SCAT=ZEROC
++             JS=0
++             DO JTYP=2,N_PROT
++               NBTYP=NATYP(JTYP)
++               LMJ=LMAX(JTYP,JE)
++               NLMJ=(LMJ+1)*(LMJ+1)
++               DO JNUM=1,NBTYP
++                 JS=JS+1
++                 JATL=NCORR(JNUM,JTYP)
++                 SCAT_TYP(JS)=JTYP
++                 SCAT_JATL(JS)=JATL
++                 XOJ_S(JS)=SYM_AT(1,JATL)-EMET(1)
++                 YOJ_S(JS)=SYM_AT(2,JATL)-EMET(2)
++                 ZOJ_S(JS)=SYM_AT(3,JATL)-EMET(3)
++                 ROJ_S(JS)=SQRT(XOJ_S(JS)*XOJ_S(JS)+
++     1                         YOJ_S(JS)*YOJ_S(JS)+
++     2                         ZOJ_S(JS)*ZOJ_S(JS))
++                 ZSURFJ_S(JS)=VAL(1)-SYM_AT(3,JATL)
++                 CTROIS1_S(JS)=ZOJ_S(JS)/ROJ_S(JS)
++                 IF(CTROIS1_S(JS).GT.1.) CTROIS1_S(JS)=1.
++                 IF(CTROIS1_S(JS).LT.-1.) CTROIS1_S(JS)=-1.
++                 IF(I_TEST.NE.2) THEN
++                   DO KK_ACT=1,NLF_ACT
++                     INDF=INDF_ACT(KK_ACT)
++                     DO INDJ=1,NLMJ
++                       TAU_SCAT(INDJ,KK_ACT,JS)=TAU(INDJ,INDF,JATL)
++                     ENDDO
++                   ENDDO
++                 ENDIF
++               ENDDO
++             ENDDO
++           ENDIF
++           IF(ALLOCATED(ATTSE_DIR)) DEALLOCATE(ATTSE_DIR)
++           IF(ALLOCATED(YLM_FLAT)) DEALLOCATE(YLM_FLAT)
++           IF(ALLOCATED(F_AMP)) DEALLOCATE(F_AMP)
++           NDIR_CAP=49
++           ALLOCATE(ATTSE_DIR(NDIR_CAP),YLM_FLAT(NLM_MAX,NDIR_CAP),
++     1             F_AMP(NLF_ACT,NDIR_CAP))
  C
  C    Calculation of the Photoelectron Diffraction formula
  C
-@@ -948,6 +949,7 @@
+@@ -603,6 +724,106 @@
+            SEPSDIR_2=0.
+            SEPSDIF_2=0.
+ C
++C    Hoist HARSPH, ATT_M, and (J, LJ) contraction outside JEPS & MI loops
++C
++           IF(NDIR.GT.NDIR_CAP) THEN
++             DEALLOCATE(ATTSE_DIR,YLM_FLAT,F_AMP)
++             NDIR_CAP=NDIR
++             ALLOCATE(ATTSE_DIR(NDIR_CAP),YLM_FLAT(NLM_MAX,NDIR_CAP),
++     1               F_AMP(NLF_ACT,NDIR_CAP))
++           ENDIF
++           DO JDIR=1,NDIR
++             IF(IATTS.EQ.1) THEN
++               ATTSE_DIR(JDIR)=EXP(-ZSURFE*GAMMA/DIRANA(3,JDIR))
++             ELSE
++               ATTSE_DIR(JDIR)=ATTSE_INIT
++             ENDIF
++             CALL HARSPH(NL_M,THETAR(JDIR),PHIR(JDIR),YLME,LMMAX)
++             DO L_H=0,LMMAX
++               IL_H=L_H*L_H+L_H+1
++               DO M_H=-L_H,L_H
++                 YLM_FLAT(IL_H+M_H,JDIR)=YLME(L_H,M_H)
++               ENDDO
++             ENDDO
++             IF(I_TEST.NE.2) THEN
++               DO KK_ACT=1,NLF_ACT
++                 C_SUM=ZEROC
++                 DO INDH=1,NLME
++                   C_SUM=C_SUM+YLM_FLAT(INDH,JDIR)*TAU_EM(INDH,KK_ACT)
++                 ENDDO
++                 F_AMP(KK_ACT,JDIR)=C_SUM*ATTSE_DIR(JDIR)
++               ENDDO
++               IF(N_SCAT.GT.0) THEN
++                 DO JS=1,N_SCAT
++                   JTYP=SCAT_TYP(JS)
++                   JATL=SCAT_JATL(JS)
++                   ATTSJ_CUR=ATTSJ
++                   IF(IATTS.EQ.1) THEN
++                     ATTSJ_CUR=EXP(-ZSURFJ_S(JS)*GAMMA/DIRANA(3,JDIR))
++                   ENDIF
++                   CSTHJR=(XOJ_S(JS)*DIRANA(1,JDIR)+
++     1                    YOJ_S(JS)*DIRANA(2,JDIR)+
++     2                    ZOJ_S(JS)*DIRANA(3,JDIR))/ROJ_S(JS)
++                   IF((IDWSPH.EQ.1).AND.(ISPEED.EQ.1)) THEN
++                     DWTER=1.
++                   ELSE
++                     IF(IDCM.GE.1) THEN
++                       UJJ=UJ_SQ(JTYP)
++                     ELSE
++                       UJJ=UJ2(JTYP)
++                     ENDIF
++                     IF(ABS(ZSURFJ_S(JS)).LE.SMALL) THEN
++                       IF(ABS(CSTHJR-1.).GT.SMALL) THEN
++                         CSKZ2J=(DIRANA(3,JDIR)-CTROIS1_S(JS))*
++     1                         (DIRANA(3,JDIR)-CTROIS1_S(JS))/
++     2                         (2.-2.*CSTHJR)
++                       ELSE
++                         CSKZ2J=1.
++                       ENDIF
++                       UJJ=UJJ*(1.+CSKZ2J*(RSJ-1.))
++                     ENDIF
++                     IF((ISPEED.EQ.0).AND.(IDWSPH.EQ.1)) THEN
++                       XK2UJ2=VK2(JE)*UJJ
++                       CALL DWSPH(JTYP,JE,XK2UJ2,TLT,ISPEED)
++                       DWTER=1.
++                     ELSEIF(IDWSPH.EQ.1) THEN
++                       DWTER=1.
++                     ELSE
++                       DWTER=EXP(-VK2(JE)*UJJ*(1.-CSTHJR))
++                     ENDIF
++                   ENDIF
++                   IF(JATL.EQ.JATLEM) THEN
++                     W_S(JS)=ATTSE_DIR(JDIR)*DWTER
++                   ELSE
++                     W_S(JS)=ATTSJ_CUR*DWTER*
++     1                      CEXP(-IC*VK(JE)*ROJ_S(JS)*CSTHJR)
++                   ENDIF
++                 ENDDO
++                 DO KK_ACT=1,NLF_ACT
++                   DO INDH=1,NLM_MAX
++                     C_LM(INDH,KK_ACT)=ZEROC
++                   ENDDO
++                 ENDDO
++                 DO JS=1,N_SCAT
++                   WJ_CUR=W_S(JS)
++                   DO KK_ACT=1,NLF_ACT
++                     DO INDH=1,NLM_MAX
++                       C_LM(INDH,KK_ACT)=C_LM(INDH,KK_ACT)+
++     1                                  TAU_SCAT(INDH,KK_ACT,JS)*WJ_CUR
++                     ENDDO
++                   ENDDO
++                 ENDDO
++                 DO KK_ACT=1,NLF_ACT
++                   C_SUM=ZEROC
++                   DO INDH=1,NLM_MAX
++                     C_SUM=C_SUM+YLM_FLAT(INDH,JDIR)*C_LM(INDH,KK_ACT)
++                   ENDDO
++                   F_AMP(KK_ACT,JDIR)=F_AMP(KK_ACT,JDIR)+C_SUM
++                 ENDDO
++               ENDIF
++             ENDIF
++           ENDDO
++C
+ C    Loop over the directions of polarization
+ C
+            DO JEPS=1,NEPS
+@@ -684,9 +905,7 @@
+ C    Loop over the different directions of the analyzer contained in a cone
+ C
+             DO JDIR=1,NDIR
+-             IF(IATTS.EQ.1) THEN
+-               ATTSE=EXP(-ZSURFE*GAMMA/DIRANA(3,JDIR))
+-             ENDIF
++             ATTSE=ATTSE_DIR(JDIR)
+ C
+              SMIDIR_1=0.
+              SMIDIF_1=0.
+@@ -696,15 +915,13 @@
+ C    Loop over the equiprobable azimuthal quantum numbers MI corresponding 
+ C                          to the initial state LI
+ C
+-             LME=LMAX(1,JE)
+-             CALL HARSPH(NL_M,THETAR(JDIR),PHIR(JDIR),YLME,LME)
+              DO MI=-LI,LI
+               SJDIR_1=ZEROC
+               SJDIF_1=ZEROC
+               SJDIR_2=ZEROC
+               SJDIF_2=ZEROC
+ C
+-C    Calculation of the direct emission (used a a reference for the output)
++C    Direct emission + factorized O(N_LF) multiple-scattering amplitude
+ C
+               DO LF=LF1,LF2,ISTEP_LF
+                 LR=1+(1+LF-LI)/2
+@@ -721,143 +938,22 @@
+                   INDF=ILF+MF
+                   IF((MF.LT.MI-1).OR.(MF.GT.MI+1)) GOTO 444
+                   IF((INITL.EQ.0).AND.(MF.NE.MI)) GOTO 444
+-                  SJDIR_1=SJDIR_1+YLME(LF,MF)*ATTSE*MLIL0(1,MI,LMR)*
+-     1                            R2
++                  SJDIR_1=SJDIR_1+YLM_FLAT(INDF,JDIR)*ATTSE*
++     1                            MLIL0(1,MI,LMR)*R2
+                   IF(IDICHR.GE.1) THEN
+-                    SJDIR_2=SJDIR_2+YLME(LF,MF)*ATTSE*MLIL0(2,MI,LMR)*
+-     1                              R2
++                    SJDIR_2=SJDIR_2+YLM_FLAT(INDF,JDIR)*ATTSE*
++     1                              MLIL0(2,MI,LMR)*R2
+                   ENDIF
+-C                  
+-C    Contribution of the absorber to TAU (initialization of SJDIF)
+-C
+                   IF(I_TEST.EQ.2) GOTO 444
+-                  SL0DIF=ZEROC
+-                  DO L0=0,LME
+-                    IL0=L0*L0+L0+1
+-                    SL0DIF=SL0DIF+YLME(L0,0)*TAU(IL0,INDF,1)
+-                    DO M0=1,L0
+-                     IND01=IL0+M0
+-                     IND02=IL0-M0
+-                     SL0DIF=SL0DIF+(YLME(L0,M0)*
+-     1                              TAU(IND01,INDF,1)+
+-     2                              YLME(L0,-M0)*
+-     3                              TAU(IND02,INDF,1))
+-                    ENDDO
+-                  ENDDO
+-                  SJDIF_1=SJDIF_1+SL0DIF*MLIL0(1,MI,LMR)
++                  KK_ACT=K_OF_INDF(INDF)
++                  SLF_VAL=F_AMP(KK_ACT,JDIR)
++                  SJDIF_1=SJDIF_1+SLF_VAL*MLIL0(1,MI,LMR)
+                   IF(IDICHR.GE.1) THEN
+-                    SJDIF_2=SJDIF_2+SL0DIF*MLIL0(2,MI,LMR)
++                    SJDIF_2=SJDIF_2+SLF_VAL*MLIL0(2,MI,LMR)
+                   ENDIF
+  444              CONTINUE
+                 ENDDO
+               ENDDO
+-              SJDIF_1=SJDIF_1*ATTSE
+-              IF(IDICHR.GE.1) THEN
+-                SJDIF_2=SJDIF_2*ATTSE
+-              ENDIF
+-C
+-C    Loop over the last atom J encountered by the photoelectron 
+-C                  before escaping the solid
+-C
+-              IF(I_TEST.EQ.2) GOTO 111
+-              DO JTYP=2,N_PROT
+-               NBTYP=NATYP(JTYP)
+-               LMJ=LMAX(JTYP,JE)
+-               DO JNUM=1,NBTYP
+-                JATL=NCORR(JNUM,JTYP)
+-                XOJ=SYM_AT(1,JATL)-EMET(1)
+-                YOJ=SYM_AT(2,JATL)-EMET(2)
+-                ZOJ=SYM_AT(3,JATL)-EMET(3)
+-                ROJ=SQRT(XOJ*XOJ+YOJ*YOJ+ZOJ*ZOJ)
+-                ZSURFJ=VAL(1)-SYM_AT(3,JATL)
+-                CALL HARSPH(NL_M,THETAR(JDIR),PHIR(JDIR),YLMR,
+-     1                      LMJ)
+-                IF(IATTS.EQ.1) THEN
+-                  ATTSJ=EXP(-ZSURFJ*GAMMA/DIRANA(3,JDIR))
+-                ENDIF
+-                CSTHJR=(XOJ*DIRANA(1,JDIR)+YOJ*DIRANA(2,JDIR)+
+-     1                  ZOJ*DIRANA(3,JDIR))/ROJ
+-                IF((IDWSPH.EQ.1).AND.(ISPEED.EQ.1)) GOTO 78
+-                CTROIS1=ZOJ/ROJ
+-                IF(CTROIS1.GT.1.)  THEN
+-                  CTROIS1=1.
+-                ELSEIF(CTROIS1.LT.-1.) THEN
+-                  CTROIS1=-1.
+-                ENDIF
+-                IF(IDCM.GE.1) THEN
+-                  UJ2(JTYP)=UJ_SQ(JTYP)
+-                ENDIF
+-                IF(ABS(ZSURFJ).LE.SMALL) THEN 
+-                  IF(ABS(CSTHJR-1.).GT.SMALL) THEN
+-                    CSKZ2J=(DIRANA(3,JDIR)-CTROIS1)*
+-     1                     (DIRANA(3,JDIR)-CTROIS1)/(2.
+-     2                      -2.*CSTHJR)
+-                  ELSE
+-                    CSKZ2J=1.
+-                  ENDIF
+-                  UJJ=UJ2(JTYP)*(1.+CSKZ2J*(RSJ-1.))
+-                ELSE
+-                  UJJ=UJ2(JTYP)
+-                ENDIF
+-                IF((ISPEED.EQ.0).AND.(IDWSPH.EQ.1)) THEN
+-                  XK2UJ2=VK2(JE)*UJJ
+-                  CALL DWSPH(JTYP,JE,XK2UJ2,TLT,ISPEED)
+-                ENDIF
+- 78             IF(IDWSPH.EQ.1) THEN
+-                  DWTER=1.
+-                ELSE
+-                  DWTER=EXP(-VK2(JE)*UJJ*(1.-CSTHJR))
+-                ENDIF
+-                IF(JATL.EQ.JATLEM) THEN
+-                  ATT_M=ATTSE*DWTER
+-                ELSE
+-                  ATT_M=ATTSJ*DWTER*CEXP(-IC*VK(JE)*ROJ*CSTHJR)
+-                ENDIF
+-C
+-                SLF_1=ZEROC
+-                SLF_2=ZEROC
+-                DO LF=LF1,LF2,ISTEP_LF
+-                 LR=1+(1+LF-LI)/2
+-                 LRR=3*(LR-1)
+-                 ILF=LF*LF+LF+1
+-                 DO MF=-LF,LF
+-                  MR=2+MF-MI
+-                  INDF=ILF+MF
+-                  IF((MF.LT.MI-1).OR.(MF.GT.MI+1)) GOTO 555
+-                  IF((INITL.EQ.0).AND.(MF.NE.MI)) GOTO 555
+-                  LMR=LRR+MR
+-                  SLJDIF=ZEROC
+-                  DO LJ=0,LMJ
+-                   ILJ=LJ*LJ+LJ+1
+-                   SMJDIF=YLMR(LJ,0)*TAU(ILJ,INDF,JATL)
+-                   IF(LJ.GT.0) THEN
+-                     DO MJ=1,LJ
+-                      INDJ1=ILJ+MJ
+-                      INDJ2=ILJ-MJ
+-                      SMJDIF=SMJDIF+(YLMR(LJ,MJ)*
+-     1                               TAU(INDJ1,INDF,JATL)+
+-     2                               YLMR(LJ,-MJ)*
+-     3                               TAU(INDJ2,INDF,JATL))
+-                     ENDDO
+-                   ENDIF  
+-                   SLJDIF=SLJDIF+SMJDIF
+-                  ENDDO
+-                  SLF_1=SLF_1+SLJDIF*MLIL0(1,MI,LMR)
+-                  IF(IDICHR.GE.1) THEN
+-                    SLF_2=SLF_2+SLJDIF*MLIL0(2,MI,LMR)
+-                  ENDIF
+- 555              CONTINUE
+-                 ENDDO
+-                ENDDO
+-                SJDIF_1=SJDIF_1+SLF_1*ATT_M
+-                IF(IDICHR.GE.1) THEN
+-                  SJDIF_2=SJDIF_2+SLF_2*ATT_M 
+-                ENDIF
+-C
+-C     End of the loops over the last atom J 
+-C
+-               ENDDO
+-              ENDDO
+ C
+ C     Writing the amplitudes in file IOUT for APECS, or
+ C       in file IOUT2 for PhD (orientated orbitals' case)
+@@ -948,6 +1044,7 @@
  C
             ENDDO
  C
@@ -1321,7 +1745,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
             IF(SPECTRO.EQ.'APC') GOTO 222
             IF(IDICHR.EQ.0) THEN
               IF(ISOM.EQ.2) THEN
-@@ -986,6 +988,7 @@
+@@ -986,6 +1083,7 @@
               ENDIF
             ENDIF
   222       CONTINUE
@@ -1329,7 +1753,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
  C
  C     End of the loop on the scanned angle
  C
-@@ -996,6 +999,7 @@
+@@ -996,6 +1094,7 @@
  C     End of the loop on the fixed angle
  C
           ENDDO
@@ -1337,7 +1761,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
  C
  C     End of the loop on the energy
  C
-@@ -1027,10 +1031,14 @@
+@@ -1027,10 +1126,14 @@
  c      IF(((NEMET.GT.1).OR.(NPLAN.GT.1)).AND.(ISOM.EQ.0)) THEN
        IF(((NEMET.GT.1).OR.(NPLAN.GT.0)).AND.(ISOM.EQ.0)) THEN
          NP=0
@@ -1352,10 +1776,35 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
        ENDIF
        GOTO 7
     6  WRITE(IUO1,55)
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f
+@@ -1126,6 +1229,23 @@
+   89  FORMAT(/,4X,'..........................................',
+      1         '.....................................')    
+ C
+-   7  RETURN
++   7  IF(ALLOCATED(K_OF_INDF)) DEALLOCATE(K_OF_INDF)
++      IF(ALLOCATED(INDF_ACT)) DEALLOCATE(INDF_ACT)
++      IF(ALLOCATED(TAU_EM)) DEALLOCATE(TAU_EM)
++      IF(ALLOCATED(C_LM)) DEALLOCATE(C_LM)
++      IF(ALLOCATED(TAU_SCAT)) DEALLOCATE(TAU_SCAT)
++      IF(ALLOCATED(W_S)) DEALLOCATE(W_S)
++      IF(ALLOCATED(XOJ_S)) DEALLOCATE(XOJ_S)
++      IF(ALLOCATED(YOJ_S)) DEALLOCATE(YOJ_S)
++      IF(ALLOCATED(ZOJ_S)) DEALLOCATE(ZOJ_S)
++      IF(ALLOCATED(ROJ_S)) DEALLOCATE(ROJ_S)
++      IF(ALLOCATED(ZSURFJ_S)) DEALLOCATE(ZSURFJ_S)
++      IF(ALLOCATED(CTROIS1_S)) DEALLOCATE(CTROIS1_S)
++      IF(ALLOCATED(SCAT_TYP)) DEALLOCATE(SCAT_TYP)
++      IF(ALLOCATED(SCAT_JATL)) DEALLOCATE(SCAT_JATL)
++      IF(ALLOCATED(ATTSE_DIR)) DEALLOCATE(ATTSE_DIR)
++      IF(ALLOCATED(YLM_FLAT)) DEALLOCATE(YLM_FLAT)
++      IF(ALLOCATED(F_AMP)) DEALLOCATE(F_AMP)
++      RETURN
+ C
+       END
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f
 --- a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f	1970-01-01 00:00:00.000000000 +0000
-+++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f	2026-11-18 22:35:09.531485204 +0100
-@@ -0,0 +1,373 @@
++++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f	2026-12-17 17:47:26.752033979 +0100
+@@ -0,0 +1,400 @@
 +C
 +C=======================================================================
 +C
@@ -1368,7 +1817,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +C   Host side (this routine), with the same formulas as the CPU branch of
 +C     INV_MAT_MS: the row descriptors, the column descriptors, the pair
 +C     functions YPAIR, HPAIR, ATTPAIR of each column atom, the Gaunt cache
-+C     GNTC (as in the earlier GPU version, ped_assembly), and the reduced right-hand sides B (the
++C     GNTC (as V1 ped_assembly), and the reduced right-hand sides B (the
 +C     absorber columns LF1..LF2 step ISTEP_LF). These are small per-pair
 +C     arrays. The n x n matrix is NOT built here.
 +C   GPU side (v2/src/solver/msspec_v2_gpu.cu): the matrix is assembled on
@@ -1402,9 +1851,11 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +C
 +      INTEGER, ALLOCATABLE :: IROWA(:),IROWL(:),IROWM(:),IROWG(:)
 +      INTEGER, ALLOCATABLE :: ICOLL(:),ICOLM(:),ICOLI(:)
++      INTEGER, ALLOCATABLE :: KAT_LIST(:),KLM_LIST(:)
 +      COMPLEX*16, ALLOCATABLE :: ROWT(:),YPAIR(:,:,:),HPAIR(:,:)
 +      COMPLEX*16, ALLOCATABLE :: B(:,:),X(:,:)
 +      REAL*8, ALLOCATABLE :: GNTC(:,:,:),ATTP(:)
++      INTEGER KPAIR_N,KP,LM_JK
 +C
 +      ONEC=(1.D0,0.D0)
 +      IC=(0.D0,1.D0)
@@ -1420,9 +1871,10 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +        N=N+NATYP(JTYP)*(LMAX(JTYP,JE)+1)*(LMAX(JTYP,JE)+1)
 +      ENDDO
 +C
-+C  Gaunt cache GNTC(0:V2GL,1:V2MAXL,1:V2MAXL), as in the earlier GPU version (ped_assembly)
++C  Gaunt cache GNTC(0:V2GL,1:V2MAXL,1:V2MAXL), as in V1 ped_assembly
 +C    (row index INDK = LK*LK+LK+MK+1, column index INDJ = LJ*LJ+LJ+MJ+1)
 +C
++      CALL V2PT_START(1)
 +      V2MAXLK=0
 +      DO KTYP=1,N_PROT
 +        V2MAXLK=MAX(V2MAXLK,LMAX(KTYP,JE))
@@ -1430,6 +1882,8 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +      V2GL=2*V2MAXLK
 +      V2MAXL=(V2MAXLK+1)*(V2MAXLK+1)
 +      ALLOCATE(GNTC(0:V2GL,V2MAXL,V2MAXL))
++!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1)
++!$OMP& PRIVATE(LK,MK,INDK,LJ,MJ,INDJ,GNT)
 +      DO LK=0,V2MAXLK
 +        DO MK=-LK,LK
 +          INDK=LK*LK+LK+MK+1
@@ -1441,6 +1895,18 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +              GNTC(0:V2GL,INDJ,INDK)=GNT(0:V2GL)
 +            ENDDO
 +          ENDDO
++        ENDDO
++      ENDDO
++!$OMP END PARALLEL DO
++C
++      ALLOCATE(KAT_LIST(NATOMS),KLM_LIST(NATOMS))
++      KPAIR_N=0
++      DO KTYP=1,N_PROT
++        LMK=LMAX(KTYP,JE)
++        DO KNUM=1,NATYP(KTYP)
++          KPAIR_N=KPAIR_N+1
++          KAT_LIST(KPAIR_N)=NCORR(KNUM,KTYP)
++          KLM_LIST(KPAIR_N)=LMK
 +        ENDDO
 +      ENDDO
 +C
@@ -1526,30 +1992,33 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +          YPAIR=ZEROC
 +          HPAIR=ZEROC
 +          ATTP=0.D0
-+          DO KTYP=1,N_PROT
-+            LMK=LMAX(KTYP,JE)
-+            DO KNUM=1,NATYP(KTYP)
-+              KATL=NCORR(KNUM,KTYP)
-+              IF(KATL.NE.JATL) THEN
-+                XKJ=DBLE(SYM_AT(1,KATL)-XJ)
-+                YKJ=DBLE(SYM_AT(2,KATL)-YJ)
-+                ZKJ=DBLE(SYM_AT(3,KATL)-ZJ)
-+                RKJ=DSQRT(XKJ*XKJ+YKJ*YKJ+ZKJ*ZKJ)
-+                KRKJ=DBLE(VK(JE))*RKJ
-+                ATTP(KATL)=DEXP(-DIMAG(DCMPLX(VK(JE)))*RKJ)
-+                EXPKJ=(XKJ+IC*YKJ)/RKJ
-+                ZDKJ=ZKJ/RKJ
-+                CALL SPH_HAR2(NL2,ZDKJ,EXPKJ,YLM,LMJ+LMK)
-+                CALL BESPHE2(LMJ+LMK+1,IBESS,KRKJ,HL1)
-+                DO L=0,NL2
-+                  DO M=-NL2,NL2
-+                    YPAIR(L,M,KATL)=YLM(L,M)
-+                  ENDDO
-+                  HPAIR(L,KATL)=HL1(L)
++!$OMP PARALLEL DO SCHEDULE(STATIC)
++!$OMP& PRIVATE(KP,KATL,LMK,LM_JK,XKJ,YKJ,ZKJ,RKJ,KRKJ,
++!$OMP&         EXPKJ,ZDKJ,YLM,HL1,L,M)
++          DO KP=1,KPAIR_N
++            KATL=KAT_LIST(KP)
++            LMK=KLM_LIST(KP)
++            IF(KATL.NE.JATL) THEN
++              LM_JK=LMJ+LMK
++              XKJ=DBLE(SYM_AT(1,KATL)-XJ)
++              YKJ=DBLE(SYM_AT(2,KATL)-YJ)
++              ZKJ=DBLE(SYM_AT(3,KATL)-ZJ)
++              RKJ=DSQRT(XKJ*XKJ+YKJ*YKJ+ZKJ*ZKJ)
++              KRKJ=DBLE(VK(JE))*RKJ
++              ATTP(KATL)=DEXP(-DIMAG(DCMPLX(VK(JE)))*RKJ)
++              EXPKJ=(XKJ+IC*YKJ)/RKJ
++              ZDKJ=ZKJ/RKJ
++              CALL SPH_HAR2(NL2,ZDKJ,EXPKJ,YLM,LM_JK)
++              CALL BESPHE2(LM_JK+1,IBESS,KRKJ,HL1)
++              DO L=0,LM_JK
++                DO M=-L,L
++                  YPAIR(L,M,KATL)=YLM(L,M)
 +                ENDDO
-+              ENDIF
-+            ENDDO
++                HPAIR(L,KATL)=HL1(L)
++              ENDDO
++            ENDIF
 +          ENDDO
++!$OMP END PARALLEL DO
 +C
 +C  Column descriptors of atom JATL: LJ, MJ, local index ILJ+MJ
 +C
@@ -1579,13 +2048,18 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +        CALL MSSPEC_V2_GPU_UPLOAD(N,SMH)
 +        DEALLOCATE(SMH)
 +      ENDIF
++      CALL V2PT_STOP(1)
 +C
 +C  Solve MS * X = B on the GPU (X is FP64)
 +C
++      CALL V2PT_START(2)
 +      CALL MSSPEC_V2_GPU_SOLVE(N,NRHS,B,X)
++      CALL V2PT_STOP(2)
 +C
 +C   Storage of the Tau matrix: copy of the IRHSRD=1 branch of
 +C     INV_MAT_MS, with X in place of IN
++C
++      CALL V2PT_START(5)
 +C
 +      KCOL=0
 +      DO LJ=0,LMAX(1,JE)
@@ -1615,6 +2089,8 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +        ENDIF
 +      ENDDO
 +C
++      CALL V2PT_STOP(5)
++      DEALLOCATE(KAT_LIST,KLM_LIST)
 +      DEALLOCATE(IROWA,IROWL,IROWM,IROWG,ROWT,B,X,GNTC,ATTP)
 +      DEALLOCATE(YPAIR,HPAIR,ICOLL,ICOLM,ICOLI)
 +      RETURN
@@ -1729,10 +2205,10 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +      ENDIF
 +      RETURN
 +      END
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym.mk b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym.mk
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym.mk b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym.mk
 --- a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym.mk	2025-02-26 13:07:29.000000000 +0100
-+++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym.mk	2026-11-18 22:02:30.273723446 +0100
-@@ -8,4 +8,15 @@
++++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym.mk	2026-12-17 17:47:17.282954133 +0100
+@@ -8,4 +8,18 @@
  MAIN_F = phd_mi_noso_nosp_nosym/main.f
  SO     = _phd_mi_noso_nosp_nosym.so
  
@@ -1745,20 +2221,63 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +
  include ../../../options.mk
 +
++$(BUILDDIR)/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.o: FFLAGS := $(FFLAGS) -O3 -march=native -fopenmp
++$(BUILDDIR)/phd_mi_noso_nosp_nosym/phddif_mi.o: FFLAGS := $(FFLAGS) -O3 -march=native
++
 +$(BUILDDIR)/msspec_v2_gpu.o: ../../../../../../src/solver/msspec_v2_gpu.cu ../../../../../../src/solver/half_lu.cuh ../../../../../../src/solver/lblock_lu.cuh ../../../../../../src/solver/sym_lblock_lu.cuh
 +	mkdir -p $(dir $@)
 +	/usr/bin/nvcc -arch=sm_86 -O3 -Xcompiler=-fPIC -c $< -o $@
-diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/options.mk b/msspec_python3/src/options.mk
+diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output -x '*.bak' -x phagen a/msspec_python3/src/options.mk b/msspec_python3/src/options.mk
 --- a/msspec_python3/src/options.mk	2025-02-26 13:07:29.000000000 +0100
-+++ b/msspec_python3/src/options.mk	2026-11-18 21:44:22.230047979 +0100
-@@ -141,8 +141,8 @@
++++ b/msspec_python3/src/options.mk	2026-12-17 17:40:29.422514943 +0100
+@@ -1,9 +1,9 @@
+-PYTHON   = python
++PYTHON   = python3
+ PYMAJ    = 3
+ PYMIN    = 5
+ 
+ FC       = gfortran
+-F2PY     = f2py --f77exec=$(FC) --f90exec=$(FC)
++F2PY     = $(PYTHON_EXE) -m numpy.f2py --f77exec=$(FC) --f90exec=$(FC)
+ 
+ NO_VENV  = 0
+ DEBUG    = 0
+@@ -31,7 +31,7 @@
+ ################################################################################
+ # F2PY CONFIGURATION                                                           #
+ ################################################################################
+-F2PYFLAGS     = --opt=-O2 -llapack
++F2PYFLAGS     = --opt=-O2 -llapack -lblas -lgomp
+ F2PYFLAGS_DBG = --debug-capi --debug
+ ################################################################################
+ 
+@@ -141,8 +141,24 @@
  	$(FC) $(FFLAGS) -J $(BUILDDIR) -I $(BUILDDIR) -fPIC -o $@ -c $^ $(OUPUT_REDIRECTION)
  
  
 -$(SO): $(OBJS) $(MAIN_F)
-+$(SO): $(OBJS) $(MAIN_F) $(EXTRA_OBJECTS)
- 	@echo "building Python binding $@..."      
- 	mkdir -p $(BUILDDIR)
+-	@echo "building Python binding $@..."      
+-	mkdir -p $(BUILDDIR)
 -	$(F2PY) $(F2PYFLAGS) -I$(BUILDDIR) -m $(basename $@) -c $(OBJS) $(MAIN_F) $(OUPUT_REDIRECTION)
-+	LDFLAGS="$(LDFLAGS) $(EXTRA_LDFLAGS)" $(F2PY) $(F2PYFLAGS) $(EXTRA_LINK_FLAGS) -I$(BUILDDIR) -m $(basename $@) -c $(OBJS) $(EXTRA_OBJECTS) $(MAIN_F) $(OUPUT_REDIRECTION)
- 	mv $(basename $@).*.so $@
+-	mv $(basename $@).*.so $@
++SO_BUILD ?= $(SO)
++ifneq ($(CUDA_BUILD),)
++SO_BUILD = $(BUILDDIR)/msspec_mode_$(CUDA_BUILD)/$(SO)
++endif
++
++NVCC        ?= /usr/local/cuda/bin/nvcc
++NVCC_CCBIN  ?= g++-13
++CUDA_ARCH   ?= sm_86
++CUDA_LIBDIR ?= /usr/local/cuda/lib64
++
++$(SO_BUILD): $(OBJS) $(MAIN_F) $(EXTRA_OBJECTS) $(GPU_OBJECTS)
++	@echo "building Python binding $@..."
++	mkdir -p $(dir $@) $(BUILDDIR)
++	LDFLAGS="$(LDFLAGS) $(EXTRA_LDFLAGS) $(GPU_CXX_LINK_FLAGS)" $(F2PY) $(F2PYFLAGS) $(EXTRA_LINK_FLAGS) $(GPU_LINK_FLAGS) -I$(abspath $(BUILDDIR)) -m $(basename $(SO)) -c $(abspath $(OBJS)) $(abspath $(EXTRA_OBJECTS)) $(abspath $(GPU_OBJECTS)) $(abspath $(MAIN_F)) $(OUPUT_REDIRECTION)
++	mv $(basename $(SO)).*.so $@
++
++ifneq ($(SO_BUILD),$(SO))
++.PHONY: FORCE_MODE_LINK
++$(SO): $(SO_BUILD) FORCE_MODE_LINK
++	ln -sf $(SO_BUILD) $@
++endif

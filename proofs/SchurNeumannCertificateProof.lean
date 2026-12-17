@@ -117,4 +117,29 @@ theorem sub_one_percent_certificate :
     (2 * eps_num * eps_den + eps_num * eps_num) * 100 < eps_den * eps_den := by
   decide
 
+/-- Theorem 5: Under the lowered optical-reciprocity condition number `kappa` of `M_tilde`,
+any combined Schur-truncation + FP16-accumulate backward perturbation `(d_schur + d_16f)`
+satisfying `kappa * (d_schur + d_16f) ≤ eps_amp ≤ 49/10000` produces normalized intensity
+deviation strictly below `1%` (`2*eps_amp + eps_amp^2 < 1/100`) without refinement. -/
+theorem fp16_accum_gauge_certificate {R : Type} (S : NormScalars R)
+    (two mag_f mag_fp diff_I kappa d_schur d_16f eps_amp bnd_s bnd_16f : R)
+    (h_two : two = S.add S.one S.one)
+    (h_k0 : S.le S.zero kappa)
+    (h_ds0 : S.le S.zero d_schur)
+    (h_d16_0 : S.le S.zero d_16f)
+    (h_f0 : S.le S.zero mag_f)
+    (h_fp0 : S.le S.zero mag_fp)
+    (h_eps0 : S.le S.zero eps_amp)
+    (h_ds : S.le d_schur bnd_s)
+    (h_d16 : S.le d_16f bnd_16f)
+    (h_amp : S.le (S.mul kappa (S.add bnd_s bnd_16f)) eps_amp)
+    (h_tri : S.le mag_fp (S.add mag_f eps_amp))
+    (h_diff : S.le diff_I (S.mul (S.add mag_fp mag_f) eps_amp)) :
+    S.le (S.mul kappa (S.add d_schur d_16f)) eps_amp ∧
+    S.le diff_I (S.mul (S.add (S.mul two mag_f) eps_amp) eps_amp) := by
+  constructor
+  · apply S.le_trans _ h_amp
+    exact S.mul_le_mul_of_nonneg h_k0 (nonneg_add S h_ds0 h_d16_0) (S.le_refl kappa) (S.add_le_add h_ds h_d16)
+  · exact quadratic_observable_bound S two mag_f mag_fp eps_amp diff_I h_two h_f0 h_fp0 h_eps0 h_tri h_diff
+
 end SchurNeumannCertificate

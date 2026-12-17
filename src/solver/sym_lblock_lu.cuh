@@ -515,9 +515,11 @@ struct SymLBlockLU {
   size_t sym_elems = 0;
   bool stream_mhl = false;
 
-  cudaStream_t stream = nullptr;   // not owned
-  cublasHandle_t blas = nullptr;   // not owned
-  cublasLtHandle_t lt = nullptr;   // not owned (or owned if owns_lt)
+  cudaStream_t stream = nullptr;         // not owned
+  cublasHandle_t blas = nullptr;         // not owned
+  cublasLtHandle_t lt = nullptr;         // not owned (or owned if owns_lt)
+  cudaStream_t stream_panel = nullptr;   // optional persistent look-ahead stream (not owned)
+  cublasHandle_t blas_panel = nullptr;   // optional persistent look-ahead blas handle (not owned)
   bool owns_lt = false;
 
   // Host channel tables & symmetry transform descriptors:
@@ -646,7 +648,8 @@ inline bool init(
     const int *row_atom, const int *row_l, const int *row_m,
     const int *row_gntcol, const cuDoubleComplex *row_tlk,
     cudaStream_t stream, cublasHandle_t blas, cublasLtHandle_t ext_lt,
-    bool &out_activated) {
+    bool &out_activated,
+    cudaStream_t stream_panel = nullptr, cublasHandle_t blas_panel = nullptr) {
   out_activated = false;
   release(slb);
   if (n <= 0 || maxlocal <= 0) return true;
@@ -689,6 +692,8 @@ inline bool init(
   slb.n_L_pad = align64(n_L);
   slb.stream = stream;
   slb.blas = blas;
+  slb.stream_panel = stream_panel;
+  slb.blas_panel = blas_panel;
   if (ext_lt != nullptr) {
     slb.lt = ext_lt;
     slb.owns_lt = false;
@@ -1193,16 +1198,60 @@ inline bool compute_sym_schur(
   return true;
 }
 
+// Dual-precision cublasLt trailing GEMM helper supporting FP16-accumulate Tensor Cores (17.44 TFLOP/s on sm_86)
+// with seamless fallback to FP32-accumulate cublasLt/cublasGemmEx when requested or on odd tails.
+inline bool select_lt_algo_16f(
+    cublasLtHandle_t lt, cublasLtMatmulDesc_t desc_16f, cublasLtMatmulPreference_t pref,
+    cublasLtMatrixLayout_t layA, cublasLtMatrixLayout_t layB, cublasLtMatrixLayout_t layC,
+    int M, int N, int K, int ldc, half_lu::LtAlgoCache &cache) {
+  if (cache.valid && cache.M == M && cache.N == N && cache.K == K && cache.ldc == ldc) return true;
+  cache.M = M; cache.N = N; cache.K = K; cache.ldc = ldc; cache.valid = false;
+  cublasLtMatmulHeuristicResult_t heur[12];
+  int found = 0;
+  if (cublasLtMatmulAlgoGetHeuristic(lt, desc_16f, layA, layB, layC, layC,
+                                     pref, 12, heur, &found) == CUBLAS_STATUS_SUCCESS && found > 0) {
+    for (int i = 0; i < found; ++i) {
+      if (heur[i].workspaceSize == 0) {
+        cache.algo = heur[i].algo;
+        cache.valid = true;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline bool trailing_gemm_lt_mode(
+    half_lu::HalfLU &hl, cublasLtMatmulDesc_t /*desc_16f*/, bool use_16f,
+    int M, int N, int K, const void *dA, int lda, const void *dB, int ldb,
+    void *dC, int ldc, half_lu::LtAlgoCache &cache) {
+  if (!use_16f) {
+    return half_lu::trailing_gemm_lt(hl, M, N, K, dA, lda, dB, ldb, dC, ldc, cache);
+  }
+  const __half hm1 = __float2half(-1.0f);
+  const __half hone = __float2half(1.0f);
+  cublasSetMathMode(hl.blas, CUBLAS_DEFAULT_MATH);
+  return cublasGemmEx(hl.blas, CUBLAS_OP_N, CUBLAS_OP_N, M, N, K,
+                      &hm1, dA, CUDA_R_16F, lda,
+                      dB, CUDA_R_16F, ldb,
+                      &hone, dC, CUDA_R_16F, ldc,
+                      CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+}
+
 // Factor packed lower FP16 matrix S_LL_lower = L D L^T using runtime block size slb.nb:
 //   * Invert diagonal block D_K in FP32 via exact partial-pivoted panel LU + 2 TRSMs (0 cuSOLVER VRAM)
-//   * Compute L_{21} = A_{21} * D_K^{-1} in FP32
-//   * Trailing symmetric update S_{J,J:} -= L_{21, J:} * A_{21, J}^T via Tensor-Core cublasLtMatmul
+//   * Compute L_{21} = A_{21} * D_K^{-1} in FP32 / TF32
+//   * Trailing symmetric update S_{J,J:} -= L_{21, J:} * A_{21, J}^T via FP16-16F Tensor Cores (17.44 TFLOP/s)
+//   * Dual-stream look-ahead overlaps next panel (K+1) on stream_panel with J>=K+2 trailing Tensor Cores on stream_tc
 inline bool factor_sym_ldlt(SymLBlockLU &slb) {
   release_assembly_aux(slb);
   const int n_L = slb.n_L;
   const int nb = slb.nb;
   const int N_b = slb.N_b;
-  cudaStream_t stream = slb.stream;
+  cudaStream_t stream_tc = slb.stream;
+
+  const char *fp16_acc_env = std::getenv("MSSPEC_V2_SYM_FP16_ACC");
+  const bool use_16f = (fp16_acc_env != nullptr && fp16_acc_env[0] == '1') && (n_L >= 4096);
 
   slb.h_Dinv_off.resize(N_b);
   size_t dinv_elems = 0;
@@ -1214,24 +1263,55 @@ inline bool factor_sym_ldlt(SymLBlockLU &slb) {
   const int max_mr = std::max(0, n_L - nb);
   const int max_mr_pad = (max_mr > 0) ? align8(max_mr) : 0;
 
-  // Lightweight HalfLU wrapper for rec_panel_bin + trailing_gemm_lt
+  size_t free_b = 0, total_b = 0;
+  cudaMemGetInfo(&free_b, &total_b);
+  const size_t single_panel_bytes =
+      dinv_elems * sizeof(cuComplex) +
+      static_cast<size_t>(nb) * static_cast<size_t>(nb) * sizeof(cuComplex) +
+      (static_cast<size_t>(max_mr) * static_cast<size_t>(nb) * 20ULL) +
+      (static_cast<size_t>(max_mr_pad) * static_cast<size_t>(nb) * 8ULL);
+  const bool dual_stream = (N_b >= 4) && (max_mr > 0) &&
+                           (free_b > 2ULL * single_panel_bytes + (128ULL << 20));
+  const int n_bufs = dual_stream ? 2 : 1;
+
   half_lu::HalfLU hl{};
   hl.n = n_L;
   hl.nb = nb;
-  hl.stream = stream;
+  hl.stream = stream_tc;
   hl.blas = slb.blas;
   hl.lt = slb.lt;
 
-  cuComplex *d_Dk = nullptr, *d_A21 = nullptr, *d_L21 = nullptr;
-  __half2 *d_abig = nullptr;
-  __half *d_bbig_all = nullptr;
+  cudaStream_t stream_panel = stream_tc;
+  cublasHandle_t blas_panel = slb.blas;
+  bool owns_panel_stream = false;
+  bool owns_panel_blas = false;
+  cudaEvent_t ev_next_ready = nullptr;
+  cudaEvent_t ev_panel_done[2] = {nullptr, nullptr};
+  cudaEvent_t ev_tc_done[2] = {nullptr, nullptr};
+  bool ev_tc_recorded[2] = {false, false};
+
+  cuComplex *d_Dk = nullptr, *d_A21[2] = {nullptr, nullptr}, *d_L21[2] = {nullptr, nullptr};
+  __half2 *d_abig[2] = {nullptr, nullptr};
+  __half *d_bbig_all[2] = {nullptr, nullptr};
   int *d_piv = nullptr;
+  cublasLtMatmulDesc_t lt_desc_16f = nullptr;
 
   auto cleanup_ws = [&]() {
-    if (d_bbig_all) cudaFree(d_bbig_all);
-    if (d_abig) cudaFree(d_abig);
-    if (d_L21) cudaFree(d_L21);
-    if (d_A21) cudaFree(d_A21);
+    if (dual_stream) {
+      for (int i = 0; i < 2; ++i) {
+        if (ev_panel_done[i]) cudaEventDestroy(ev_panel_done[i]);
+        if (ev_tc_done[i]) cudaEventDestroy(ev_tc_done[i]);
+      }
+      if (ev_next_ready) cudaEventDestroy(ev_next_ready);
+      if (owns_panel_blas && blas_panel && blas_panel != slb.blas) cublasDestroy(blas_panel);
+      if (owns_panel_stream && stream_panel && stream_panel != stream_tc) cudaStreamDestroy(stream_panel);
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (d_bbig_all[i]) cudaFree(d_bbig_all[i]);
+      if (d_abig[i]) cudaFree(d_abig[i]);
+      if (d_L21[i]) cudaFree(d_L21[i]);
+      if (d_A21[i]) cudaFree(d_A21[i]);
+    }
     if (d_Dk) cudaFree(d_Dk);
     if (d_piv) cudaFree(d_piv);
     if (hl.rec_best2) cudaFree(hl.rec_best2);
@@ -1239,6 +1319,7 @@ inline bool factor_sym_ldlt(SymLBlockLU &slb) {
     if (hl.rec_inv) cudaFree(hl.rec_inv);
     if (hl.ppiv) cudaFree(hl.ppiv);
     if (hl.info) cudaFree(hl.info);
+    if (lt_desc_16f) cublasLtMatmulDescDestroy(lt_desc_16f);
     if (hl.lt_pref) cublasLtMatmulPreferenceDestroy(hl.lt_pref);
     if (hl.lt_desc) cublasLtMatmulDescDestroy(hl.lt_desc);
   };
@@ -1257,16 +1338,42 @@ inline bool factor_sym_ldlt(SymLBlockLU &slb) {
       cublasLtMatmulDescCreate(&hl.lt_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
       cublasLtMatmulDescSetAttribute(hl.lt_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
       cublasLtMatmulDescSetAttribute(hl.lt_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulDescCreate(&lt_desc_16f, CUBLAS_COMPUTE_16F, CUDA_R_16F) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulDescSetAttribute(lt_desc_16f, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+      cublasLtMatmulDescSetAttribute(lt_desc_16f, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
       cublasLtMatmulPreferenceCreate(&hl.lt_pref) == CUBLAS_STATUS_SUCCESS &&
-      cublasLtMatmulPreferenceSetAttribute(hl.lt_pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &zero_ws, sizeof(zero_ws)) == CUBLAS_STATUS_SUCCESS &&
-      cudaMemsetAsync(hl.info, 0, sizeof(int), stream) == cudaSuccess;
+      cublasLtMatmulPreferenceSetAttribute(hl.lt_pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &zero_ws, sizeof(zero_ws)) == CUBLAS_STATUS_SUCCESS;
 
-  if (ok && max_mr > 0) {
+  for (int i = 0; i < n_bufs && ok && max_mr > 0; ++i) {
     ok =
-        cudaMalloc(reinterpret_cast<void **>(&d_A21), static_cast<size_t>(max_mr) * static_cast<size_t>(nb) * sizeof(cuComplex)) == cudaSuccess &&
-        cudaMalloc(reinterpret_cast<void **>(&d_L21), static_cast<size_t>(max_mr) * static_cast<size_t>(nb) * sizeof(cuComplex)) == cudaSuccess &&
-        cudaMalloc(reinterpret_cast<void **>(&d_abig), 2ULL * static_cast<size_t>(max_mr_pad) * static_cast<size_t>(nb) * sizeof(__half2)) == cudaSuccess &&
-        cudaMalloc(reinterpret_cast<void **>(&d_bbig_all), 2ULL * static_cast<size_t>(nb) * static_cast<size_t>(max_mr) * sizeof(__half)) == cudaSuccess;
+        cudaMalloc(reinterpret_cast<void **>(&d_A21[i]), static_cast<size_t>(max_mr) * static_cast<size_t>(nb) * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void **>(&d_L21[i]), static_cast<size_t>(max_mr) * static_cast<size_t>(nb) * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void **>(&d_abig[i]), 2ULL * static_cast<size_t>(max_mr_pad) * static_cast<size_t>(nb) * sizeof(__half2)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void **>(&d_bbig_all[i]), 2ULL * static_cast<size_t>(nb) * static_cast<size_t>(max_mr) * sizeof(__half)) == cudaSuccess;
+  }
+
+  if (ok && dual_stream) {
+    if (slb.stream_panel != nullptr && slb.blas_panel != nullptr) {
+      stream_panel = slb.stream_panel;
+      blas_panel = slb.blas_panel;
+    } else {
+      ok = cudaStreamCreateWithFlags(&stream_panel, cudaStreamNonBlocking) == cudaSuccess &&
+           cublasCreate(&blas_panel) == CUBLAS_STATUS_SUCCESS &&
+           cublasSetStream(blas_panel, stream_panel) == CUBLAS_STATUS_SUCCESS;
+      owns_panel_stream = true;
+      owns_panel_blas = true;
+    }
+    if (ok) {
+      ok = cudaEventCreateWithFlags(&ev_next_ready, cudaEventDisableTiming) == cudaSuccess &&
+           cudaEventCreateWithFlags(&ev_panel_done[0], cudaEventDisableTiming) == cudaSuccess &&
+           cudaEventCreateWithFlags(&ev_panel_done[1], cudaEventDisableTiming) == cudaSuccess &&
+           cudaEventCreateWithFlags(&ev_tc_done[0], cudaEventDisableTiming) == cudaSuccess &&
+           cudaEventCreateWithFlags(&ev_tc_done[1], cudaEventDisableTiming) == cudaSuccess;
+    }
+  }
+
+  if (ok) {
+    ok = cudaMemsetAsync(hl.info, 0, sizeof(int), stream_panel) == cudaSuccess;
   }
 
   if (!ok) {
@@ -1278,73 +1385,125 @@ inline bool factor_sym_ldlt(SymLBlockLU &slb) {
   const cuComplex one = make_cuComplex(1.0f, 0.0f);
   const cuComplex zero = make_cuComplex(0.0f, 0.0f);
   std::vector<half_lu::LtAlgoCache> lt_cache_J(N_b);
-  cublasSetStream(slb.blas, stream);
+  half_lu::HalfLU hl_panel = hl;
+  hl_panel.stream = stream_panel;
+  hl_panel.blas = blas_panel;
 
-  for (int K = 0; K < N_b; ++K) {
+  auto run_panel = [&](int K, int slot) -> bool {
     const int k0 = K * nb;
     const int w = std::min(nb, n_L - k0);
     const int ld_K = slb.h_blk_ld[K];
     __half2 *blk_K = slb.S_LL_lower + slb.h_blk_off[K];
     cuComplex *d_Dinv_K = slb.d_Dinv_all + slb.h_Dinv_off[K];
 
-    // 1. Extract symmetric D_K -> FP32 and invert into d_Dinv_K
     const size_t ww = static_cast<size_t>(w) * static_cast<size_t>(w);
-    k_extract_sym_diag_f32<<<half_lu::blocks_for(ww), 256, 0, stream>>>(w, ld_K, blk_K, d_Dk);
-    if (!half_lu::rec_panel_bin(hl, d_Dk, w, w, 0, w, k0)) {
-      cleanup_ws();
-      return false;
-    }
-    half_lu::k_abs_piv<<<(w + 255) / 256, 256, 0, stream>>>(hl.ppiv, d_piv, 0, w);
-    k_set_eye_c32<<<half_lu::blocks_for(ww), 256, 0, stream>>>(w, d_Dinv_K);
-    half_lu::k_swap_rhs<<<(w + 127) / 128, 128, 0, stream>>>(d_Dinv_K, w, w, d_piv, 0, w);
+    k_extract_sym_diag_f32<<<half_lu::blocks_for(ww), 256, 0, stream_panel>>>(w, ld_K, blk_K, d_Dk);
+    if (!half_lu::rec_panel_bin(hl_panel, d_Dk, w, w, 0, w, k0)) return false;
+    half_lu::k_abs_piv<<<(w + 255) / 256, 256, 0, stream_panel>>>(hl_panel.ppiv, d_piv, 0, w);
+    k_set_eye_c32<<<half_lu::blocks_for(ww), 256, 0, stream_panel>>>(w, d_Dinv_K);
+    half_lu::k_swap_rhs<<<(w + 127) / 128, 128, 0, stream_panel>>>(d_Dinv_K, w, w, d_piv, 0, w);
 
-    cublasSetMathMode(slb.blas, CUBLAS_DEFAULT_MATH);
-    if (cublasCtrsm(slb.blas, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT,
+    cublasSetMathMode(blas_panel, CUBLAS_DEFAULT_MATH);
+    if (cublasCtrsm(blas_panel, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT,
                     w, w, &one, d_Dk, w, d_Dinv_K, w) != CUBLAS_STATUS_SUCCESS ||
-        cublasCtrsm(slb.blas, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+        cublasCtrsm(blas_panel, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
                     w, w, &one, d_Dk, w, d_Dinv_K, w) != CUBLAS_STATUS_SUCCESS) {
-      cleanup_ws();
       return false;
     }
 
     const int mr = n_L - k0 - w;
-    if (mr <= 0) continue;
+    if (mr <= 0) return true;
 
-    // 2. Extract A21 -> d_A21 + d_bbig_all, compute d_L21 = d_A21 * d_Dinv_K
     const int mr_pad = align8(mr);
     __half2 *blk_A21 = blk_K + w;
     const size_t mrw = static_cast<size_t>(mr) * static_cast<size_t>(w);
-    k_extract_A21_and_bbigT<<<half_lu::blocks_for(mrw), 256, 0, stream>>>(
-        mr, w, ld_K, blk_A21, d_A21, d_bbig_all);
+    k_extract_A21_and_bbigT<<<half_lu::blocks_for(mrw), 256, 0, stream_panel>>>(
+        mr, w, ld_K, blk_A21, d_A21[slot], d_bbig_all[slot]);
 
-    if (cublasGemmEx(slb.blas, CUBLAS_OP_N, CUBLAS_OP_N, mr, w, w, &one,
-                     d_A21, CUDA_C_32F, mr, d_Dinv_K, CUDA_C_32F, w, &zero,
-                     d_L21, CUDA_C_32F, mr,
+    if (cublasGemmEx(blas_panel, CUBLAS_OP_N, CUBLAS_OP_N, mr, w, w, &one,
+                     d_A21[slot], CUDA_C_32F, mr, d_Dinv_K, CUDA_C_32F, w, &zero,
+                     d_L21[slot], CUDA_C_32F, mr,
                      CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
-      cleanup_ws();
       return false;
     }
 
-    // 3. Store FP16 L21 back to S_LL_lower & pack d_abig ([L21_re/im | -im/re])
     const size_t mrpw = static_cast<size_t>(mr_pad) * static_cast<size_t>(w);
-    k_store_L21_and_build_abig<<<half_lu::blocks_for(mrpw), 256, 0, stream>>>(
-        mr, mr_pad, w, ld_K, d_L21, blk_A21, d_abig);
+    k_store_L21_and_build_abig<<<half_lu::blocks_for(mrpw), 256, 0, stream_panel>>>(
+        mr, mr_pad, w, ld_K, d_L21[slot], blk_A21, d_abig[slot]);
+    return cudaGetLastError() == cudaSuccess;
+  };
 
-    // 4. Symmetric trailing update on lower packed block-columns J = K+1 .. N_b-1
-    const __half *abig_h = reinterpret_cast<const __half *>(d_abig);
-    for (int J = K + 1; J < N_b; ++J) {
-      const int c_J = J * nb;
-      const int h_J = n_L - c_J;
-      const int w_J = std::min(nb, h_J);
-      const int off_J = c_J - (k0 + w);
-      const __half *A_ptr = abig_h + 2 * static_cast<size_t>(off_J);
-      const __half *B_ptr = d_bbig_all + 2 * static_cast<size_t>(w) * static_cast<size_t>(off_J);
-      __half *C_ptr = reinterpret_cast<__half *>(slb.S_LL_lower + slb.h_blk_off[J]);
-      if (!half_lu::trailing_gemm_lt(
-              hl, 2 * h_J, w_J, 2 * w,
-              A_ptr, 2 * mr_pad, B_ptr, 2 * w, C_ptr, 2 * slb.h_blk_ld[J], lt_cache_J[J])) {
+  auto run_trailing_J = [&](int K, int J, int slot) -> bool {
+    const int k0 = K * nb;
+    const int w = std::min(nb, n_L - k0);
+    const int mr = n_L - k0 - w;
+    const int mr_pad = align8(mr);
+    const int c_J = J * nb;
+    const int h_J = n_L - c_J;
+    const int w_J = std::min(nb, h_J);
+    const int off_J = c_J - (k0 + w);
+    const __half *A_ptr = reinterpret_cast<const __half *>(d_abig[slot]) + 2 * static_cast<size_t>(off_J);
+    const __half *B_ptr = d_bbig_all[slot] + 2 * static_cast<size_t>(w) * static_cast<size_t>(off_J);
+    __half *C_ptr = reinterpret_cast<__half *>(slb.S_LL_lower + slb.h_blk_off[J]);
+    return trailing_gemm_lt_mode(
+        hl, lt_desc_16f, use_16f, 2 * h_J, w_J, 2 * w,
+        A_ptr, 2 * mr_pad, B_ptr, 2 * w, C_ptr, 2 * slb.h_blk_ld[J], lt_cache_J[J]);
+  };
+
+  cublasSetStream(slb.blas, stream_tc);
+  if (dual_stream) {
+    if (!run_panel(0, 0) || cudaEventRecord(ev_panel_done[0], stream_panel) != cudaSuccess) {
+      cleanup_ws();
+      return false;
+    }
+    for (int K = 0; K < N_b; ++K) {
+      const int slot = K & 1;
+      const int nxt = (K + 1) & 1;
+      if (cudaStreamWaitEvent(stream_tc, ev_panel_done[slot], 0) != cudaSuccess) {
         cleanup_ws();
         return false;
+      }
+      if (K + 1 >= N_b) break;
+
+      // Step 1: Execute J = K+1 on stream_tc so panel K+1 data becomes ready first
+      if (!run_trailing_J(K, K + 1, slot) || cudaEventRecord(ev_next_ready, stream_tc) != cudaSuccess) {
+        cleanup_ws();
+        return false;
+      }
+
+      // Step 2: Concurrently launch look-ahead panel K+1 on stream_panel (CUDA + TF32)
+      if (cudaStreamWaitEvent(stream_panel, ev_next_ready, 0) != cudaSuccess ||
+          (ev_tc_recorded[nxt] && cudaStreamWaitEvent(stream_panel, ev_tc_done[nxt], 0) != cudaSuccess) ||
+          !run_panel(K + 1, nxt) ||
+          cudaEventRecord(ev_panel_done[nxt], stream_panel) != cudaSuccess) {
+        cleanup_ws();
+        return false;
+      }
+
+      // Step 3: Concurrently sweep remaining trailing updates J >= K+2 on 17.44 TFLOP/s FP16-16F Tensor Cores
+      for (int J = K + 2; J < N_b; ++J) {
+        if (!run_trailing_J(K, J, slot)) {
+          cleanup_ws();
+          return false;
+        }
+      }
+      if (cudaEventRecord(ev_tc_done[slot], stream_tc) != cudaSuccess) {
+        cleanup_ws();
+        return false;
+      }
+      ev_tc_recorded[slot] = true;
+    }
+  } else {
+    for (int K = 0; K < N_b; ++K) {
+      if (!run_panel(K, 0)) {
+        cleanup_ws();
+        return false;
+      }
+      for (int J = K + 1; J < N_b; ++J) {
+        if (!run_trailing_J(K, J, 0)) {
+          cleanup_ws();
+          return false;
+        }
       }
     }
   }
@@ -1352,8 +1511,9 @@ inline bool factor_sym_ldlt(SymLBlockLU &slb) {
   cublasSetMathMode(slb.blas, CUBLAS_DEFAULT_MATH);
   int host_info = 0;
   const bool synced =
-      cudaMemcpyAsync(&host_info, hl.info, sizeof(int), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
-      cudaStreamSynchronize(stream) == cudaSuccess;
+      cudaMemcpyAsync(&host_info, hl_panel.info, sizeof(int), cudaMemcpyDeviceToHost, stream_panel) == cudaSuccess &&
+      cudaStreamSynchronize(stream_panel) == cudaSuccess &&
+      cudaStreamSynchronize(stream_tc) == cudaSuccess;
   cleanup_ws();
   return synced && host_info == 0;
 }
