@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "half_lu.cuh"
@@ -502,6 +503,286 @@ __global__ void k_backsub_sym_XH(
 }
 
 // ---------------------------------------------------------------------------------------
+// M-OZAKI2-CRT-SCHUR: Exact modular RNS INT8-IMMA Schur complement + 10/8-bit q16 backsub
+
+enum SymSchurMode {
+  SYM_SCHUR_INT8_1 = 0,
+  SYM_SCHUR_OZAKI2_CRT3 = 1,
+  SYM_SCHUR_OZAKI2_CRT4 = 2
+};
+
+inline SymSchurMode env_schur_mode() {
+  const char *s = std::getenv("MSSPEC_V2_SCHUR_MODE");
+  if (s && std::strcmp(s, "ozaki2_crt3") == 0) return SYM_SCHUR_OZAKI2_CRT3;
+  if (s && std::strcmp(s, "ozaki2_crt4") == 0) return SYM_SCHUR_OZAKI2_CRT4;
+  return SYM_SCHUR_INT8_1;
+}
+
+__device__ __forceinline__ signed char rns_centered_i8(int v, int m, int half_m) {
+  int r = v % m;
+  if (r < 0) r += m;
+  if (r > half_m) r -= m;
+  return static_cast<signed char>(r);
+}
+
+__device__ __forceinline__ double crt_reconstruct_double(
+    int n_mods, int32_t c0, int32_t c1, int32_t c2, int32_t c3) {
+  if (n_mods == 3) {
+    const uint64_t r0 = static_cast<uint64_t>(((static_cast<int64_t>(c0) % 251LL) + 251LL) % 251LL);
+    const uint64_t r1 = static_cast<uint64_t>(((static_cast<int64_t>(c1) % 253LL) + 253LL) % 253LL);
+    const uint64_t r2 = static_cast<uint64_t>(((static_cast<int64_t>(c2) % 255LL) + 255LL) % 255LL);
+    const uint64_t u = (r0 * 10128855ULL + r1 * 4032315ULL + r2 * 2032096ULL) % 16193265ULL;
+    const int64_t s = (u > 8096632ULL) ? (static_cast<int64_t>(u) - 16193265LL) : static_cast<int64_t>(u);
+    return static_cast<double>(s);
+  }
+  const uint64_t r0 = static_cast<uint64_t>(((static_cast<int64_t>(c0) % 247LL) + 247LL) % 247LL);
+  const uint64_t r1 = static_cast<uint64_t>(((static_cast<int64_t>(c1) % 251LL) + 251LL) % 251LL);
+  const uint64_t r2 = static_cast<uint64_t>(((static_cast<int64_t>(c2) % 253LL) + 253LL) % 253LL);
+  const uint64_t r3 = static_cast<uint64_t>(((static_cast<int64_t>(c3) % 255LL) + 255LL) % 255LL);
+  const uint64_t u = (r0 * 3853997070ULL + r1 * 2374345545ULL +
+                      r2 * 1833871260ULL + r3 * 3936995491ULL) % 3999736455ULL;
+  const int64_t s = (u > 1999868227ULL) ? (static_cast<int64_t>(u) - 3999736455LL) : static_cast<int64_t>(u);
+  return static_cast<double>(s);
+}
+
+__global__ void k_quant_HL_cols_q16_contig(
+    int n_H, int nc_L, int K_pad, int q_max,
+    const cuComplex *__restrict__ tile_HL,
+    const int *__restrict__ col_slot,
+    int16_t *__restrict__ d_M_HL_q16_col,
+    float *__restrict__ s_HL) {
+  const int j = blockIdx.x;
+  if (j >= nc_L) return;
+  __shared__ float sm[256];
+  const cuComplex *src = tile_HL + static_cast<size_t>(j) * static_cast<size_t>(n_H);
+  float mx = 0.0f;
+  for (int q = threadIdx.x; q < n_H; q += blockDim.x) {
+    const cuComplex v = src[q];
+    mx = fmaxf(mx, fmaxf(fabsf(v.x), fabsf(v.y)));
+  }
+  sm[threadIdx.x] = mx;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
+    __syncthreads();
+  }
+  const float max_v = sm[0];
+  const float fq = static_cast<float>(q_max);
+  const int c_L = col_slot[j];
+  if (threadIdx.x == 0) s_HL[c_L] = (max_v > 0.0f) ? (max_v / fq) : 0.0f;
+  const float inv = (max_v > 0.0f) ? (fq / max_v) : 0.0f;
+
+  int16_t *dst_col = d_M_HL_q16_col + static_cast<size_t>(j) * static_cast<size_t>(K_pad);
+  short2 *dst_s2 = reinterpret_cast<short2 *>(dst_col);
+  for (int q = threadIdx.x; q < n_H; q += blockDim.x) {
+    const cuComplex v = src[q];
+    const int qr = max(-q_max, min(q_max, __float2int_rn(v.x * inv)));
+    const int qi = max(-q_max, min(q_max, __float2int_rn(v.y * inv)));
+    dst_s2[q] = make_short2(static_cast<int16_t>(qr), static_cast<int16_t>(qi));
+  }
+  for (int p = 2 * n_H + threadIdx.x; p < K_pad; p += blockDim.x) {
+    dst_col[p] = 0;
+  }
+}
+
+__global__ void k_quant_HL_cols_q16(
+    int n_H, int nc_L, int K_pad, int q_max,
+    const cuComplex *__restrict__ tile_HL,
+    const int *__restrict__ col_slot,
+    int16_t *__restrict__ M_HL_q16,
+    float *__restrict__ s_HL) {
+  const int j = blockIdx.x;
+  if (j >= nc_L) return;
+  __shared__ float sm[256];
+  const cuComplex *src = tile_HL + static_cast<size_t>(j) * static_cast<size_t>(n_H);
+  float mx = 0.0f;
+  for (int q = threadIdx.x; q < n_H; q += blockDim.x) {
+    const cuComplex v = src[q];
+    mx = fmaxf(mx, fmaxf(fabsf(v.x), fabsf(v.y)));
+  }
+  sm[threadIdx.x] = mx;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
+    __syncthreads();
+  }
+  const float max_v = sm[0];
+  const float fq = static_cast<float>(q_max);
+  const int c_L = col_slot[j];
+  if (threadIdx.x == 0) s_HL[c_L] = (max_v > 0.0f) ? (max_v / fq) : 0.0f;
+  const float inv = (max_v > 0.0f) ? (fq / max_v) : 0.0f;
+
+  int16_t *dst_col = M_HL_q16 + static_cast<size_t>(c_L) * static_cast<size_t>(K_pad);
+  short2 *dst_s2 = reinterpret_cast<short2 *>(dst_col);
+  for (int q = threadIdx.x; q < n_H; q += blockDim.x) {
+    const cuComplex v = src[q];
+    const int qr = max(-q_max, min(q_max, __float2int_rn(v.x * inv)));
+    const int qi = max(-q_max, min(q_max, __float2int_rn(v.y * inv)));
+    dst_s2[q] = make_short2(static_cast<int16_t>(qr), static_cast<int16_t>(qi));
+  }
+  for (int p = 2 * n_H + threadIdx.x; p < K_pad; p += blockDim.x) {
+    dst_col[p] = 0;
+  }
+}
+
+__global__ void k_extract_rns_cols_q16(
+    int n_H, int c_start, int wc, int N_pad, int K_pad, int modulus,
+    const int16_t *__restrict__ src_q16,
+    int8_t *__restrict__ dst_rns) {
+  const int jl = static_cast<int>(blockIdx.y);
+  if (jl >= N_pad) return;
+  const int k2 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int n_pairs = K_pad / 2;
+  if (k2 >= n_pairs) return;
+  char2 *dst = reinterpret_cast<char2 *>(dst_rns + static_cast<size_t>(jl) * static_cast<size_t>(K_pad));
+  if (jl < wc && k2 < n_H) {
+    const int half_m = modulus >> 1;
+    const short2 v = reinterpret_cast<const short2 *>(
+        src_q16 + static_cast<size_t>(c_start + jl) * static_cast<size_t>(K_pad))[k2];
+    dst[k2] = make_char2(rns_centered_i8(v.x, modulus, half_m),
+                         rns_centered_i8(v.y, modulus, half_m));
+  } else {
+    dst[k2] = make_char2(0, 0);
+  }
+}
+
+__global__ void k_pack_MLT_rns_strip_q16(
+    int n_H, int i0, int m_rows, int K_pad, int M_strip, int modulus,
+    const int16_t *__restrict__ src_q16,
+    int8_t *__restrict__ d_MLT_rns) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int k2 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int n_pairs = K_pad / 2;
+  if (k2 >= n_pairs) return;
+  if (r < m_rows) {
+    const int i = i0 + r;
+    char2 *dst0 = reinterpret_cast<char2 *>(
+        d_MLT_rns + static_cast<size_t>(2 * r) * static_cast<size_t>(K_pad));
+    char2 *dst1 = reinterpret_cast<char2 *>(
+        d_MLT_rns + static_cast<size_t>(2 * r + 1) * static_cast<size_t>(K_pad));
+    if (k2 < n_H) {
+      const int half_m = modulus >> 1;
+      const short2 v = reinterpret_cast<const short2 *>(
+          src_q16 + static_cast<size_t>(i) * static_cast<size_t>(K_pad))[k2];
+      const signed char rx = rns_centered_i8(v.x, modulus, half_m);
+      const signed char ry = rns_centered_i8(v.y, modulus, half_m);
+      dst0[k2] = make_char2(rx, static_cast<signed char>(-ry));
+      dst1[k2] = make_char2(ry, rx);
+    } else {
+      dst0[k2] = make_char2(0, 0);
+      dst1[k2] = make_char2(0, 0);
+    }
+  } else {
+    const int c_out = 2 * m_rows + (r - m_rows);
+    if (c_out < M_strip) {
+      char2 *dst = reinterpret_cast<char2 *>(
+          d_MLT_rns + static_cast<size_t>(c_out) * static_cast<size_t>(K_pad));
+      dst[k2] = make_char2(0, 0);
+    }
+  }
+}
+
+__global__ void k_crt_dequant_sub_sym_sll(
+    int n_L, int nb, int i0, int m_rows, int c0, int wc, int M_strip, int n_mods,
+    const int32_t *__restrict__ acc0,
+    const int32_t *__restrict__ acc1,
+    const int32_t *__restrict__ acc2,
+    const int32_t *__restrict__ acc3,
+    const float *__restrict__ s_HL,
+    const size_t *__restrict__ blk_off,
+    const int *__restrict__ blk_ld,
+    __half2 *__restrict__ S_LL_lower) {
+  const int r = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (r >= m_rows) return;
+  const int jl = static_cast<int>(blockIdx.y);
+  if (jl >= wc) return;
+  const int i = i0 + r;
+  const int j = c0 + jl;
+  if (i < j) return;
+
+  const size_t off = (static_cast<size_t>(jl) * static_cast<size_t>(M_strip)) / 2ULL + static_cast<size_t>(r);
+  const int2 a0 = reinterpret_cast<const int2 *>(acc0)[off];
+  const int2 a1 = reinterpret_cast<const int2 *>(acc1)[off];
+  const int2 a2 = reinterpret_cast<const int2 *>(acc2)[off];
+  const int2 a3 = (n_mods == 4) ? reinterpret_cast<const int2 *>(acc3)[off] : make_int2(0, 0);
+
+  const double vx = crt_reconstruct_double(n_mods, a0.x, a1.x, a2.x, a3.x);
+  const double vy = crt_reconstruct_double(n_mods, a0.y, a1.y, a2.y, a3.y);
+  const double sc = static_cast<double>(s_HL[i]) * static_cast<double>(s_HL[j]);
+
+  const int J = j / nb;
+  const int jc = j - J * nb;
+  const int row_in_blk = i - J * nb;
+  const size_t idx = blk_off[J] + static_cast<size_t>(row_in_blk) +
+                     static_cast<size_t>(jc) * static_cast<size_t>(blk_ld[J]);
+  const __half2 cur = S_LL_lower[idx];
+  S_LL_lower[idx] = __floats2half2_rn(
+      __low2float(cur) - static_cast<float>(vx * sc),
+      __high2float(cur) - static_cast<float>(vy * sc));
+}
+
+__global__ void k_backsub_sym_XH_q16(
+    int n_H, int n_L, int j0_global, int jChunk, int K_pad, int nrhs_chunk, int r0, int accum,
+    const int16_t *__restrict__ M_HL_q16_chunk,
+    const float *__restrict__ s_HL,
+    const cuComplex *__restrict__ X_L,
+    cuComplex *__restrict__ X_H) {
+  constexpr int JB = 64;
+  constexpr int MAX_R = 16;
+  __shared__ cuComplex sm_x[JB][MAX_R];
+
+  const int q = blockIdx.x * blockDim.x + threadIdx.x;
+  float acc_re[MAX_R];
+  float acc_im[MAX_R];
+  #pragma unroll
+  for (int r = 0; r < MAX_R; ++r) {
+    acc_re[r] = 0.0f;
+    acc_im[r] = 0.0f;
+  }
+
+  for (int j0 = 0; j0 < jChunk; j0 += JB) {
+    const int jn = min(JB, jChunk - j0);
+    const int tot = jn * nrhs_chunk;
+    for (int idx = threadIdx.x; idx < tot; idx += blockDim.x) {
+      const int jl = idx % jn;
+      const int rl = idx / jn;
+      const int j = j0_global + j0 + jl;
+      const float sc = s_HL[j];
+      const cuComplex xv = X_L[static_cast<size_t>(j) + static_cast<size_t>(r0 + rl) * static_cast<size_t>(n_L)];
+      sm_x[jl][rl] = make_cuComplex(xv.x * sc, xv.y * sc);
+    }
+    __syncthreads();
+
+    if (q < n_H) {
+      for (int jl = 0; jl < jn; ++jl) {
+        const short2 a16 = reinterpret_cast<const short2 *>(
+            M_HL_q16_chunk + static_cast<size_t>(j0 + jl) * static_cast<size_t>(K_pad))[q];
+        const float ar = static_cast<float>(a16.x);
+        const float ai = static_cast<float>(a16.y);
+        for (int rl = 0; rl < nrhs_chunk; ++rl) {
+          const cuComplex xs = sm_x[jl][rl];
+          acc_re[rl] += ar * xs.x - ai * xs.y;
+          acc_im[rl] += ar * xs.y + ai * xs.x;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (q < n_H) {
+    for (int rl = 0; rl < nrhs_chunk; ++rl) {
+      const size_t dst = static_cast<size_t>(q) + static_cast<size_t>(r0 + rl) * static_cast<size_t>(n_H);
+      if (accum) {
+        const cuComplex cur = X_H[dst];
+        X_H[dst] = make_cuComplex(cur.x - acc_re[rl], cur.y - acc_im[rl]);
+      } else {
+        X_H[dst] = make_cuComplex(-acc_re[rl], -acc_im[rl]);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------
 
 struct SymLBlockLU {
   static constexpr int kMaxStripRows = 2048;
@@ -514,6 +795,8 @@ struct SymLBlockLU {
   double tau = 0.0;
   size_t sym_elems = 0;
   bool stream_mhl = false;
+  SymSchurMode schur_mode = SYM_SCHUR_INT8_1;
+  int q_max = 127;
 
   cudaStream_t stream = nullptr;         // not owned
   cublasHandle_t blas = nullptr;         // not owned
@@ -541,7 +824,9 @@ struct SymLBlockLU {
   __half2 *S_LL_lower = nullptr;   // packed lower block-column FP16 (~0.5 n_L^2 * 4B)
   int8_t *M_HL_i8 = nullptr;       // K_pad x n_L_pad INT8 (offloaded to host before factor when needed)
   int8_t *h_M_HL_i8 = nullptr;     // optional host backup when freed before factor_sym_ldlt
-  size_t m_hl_bytes = 0;           // byte size of M_HL_i8
+  int16_t *M_HL_q16 = nullptr;     // K_pad x n_L_pad signed 9/11-bit q16 for Ozaki-II RNS Schur
+  int16_t *h_M_HL_q16 = nullptr;   // optional host q16 backup when stream_mhl == true
+  size_t m_hl_bytes = 0;           // byte size of M_HL_i8 or M_HL_q16
   float *d_scale_HL = nullptr;     // n_L_pad floats
 
   // Factorization & solve buffers (allocated in factor_sym_ldlt, kept through solve):
@@ -551,7 +836,8 @@ struct SymLBlockLU {
   // Assembly-only buffers (freed right before Schur / factor):
   cuComplex *d_tile_raw = nullptr;
   cuComplex *d_tile_HL = nullptr;
-  int8_t *d_M_HL_col = nullptr;    // K_pad * maxlocal staging buffer when stream_mhl == true
+  int8_t *d_M_HL_col = nullptr;       // K_pad * maxlocal staging buffer when stream_mhl == true
+  int16_t *d_M_HL_q16_col = nullptr;  // q16 staging buffer when stream_mhl == true && schur_mode != INT8_1
   int *d_L_atom = nullptr, *d_L_l = nullptr, *d_L_m = nullptr, *d_L_gntcol = nullptr;
   int *d_L_partner = nullptr;
   cuComplex *d_L_wleft = nullptr, *d_L_wright = nullptr;
@@ -573,6 +859,7 @@ inline void release_assembly_aux(SymLBlockLU &slb) {
   dfree(slb.d_tile_raw);
   dfree(slb.d_tile_HL);
   dfree(slb.d_M_HL_col);
+  dfree(slb.d_M_HL_q16_col);
   dfree(slb.d_L_atom); dfree(slb.d_L_l); dfree(slb.d_L_m); dfree(slb.d_L_gntcol);
   dfree(slb.d_L_partner); dfree(slb.d_L_wleft); dfree(slb.d_L_wright);
   dfree(slb.d_H_atom); dfree(slb.d_H_l); dfree(slb.d_H_m); dfree(slb.d_H_gntcol);
@@ -591,6 +878,8 @@ inline void release(SymLBlockLU &slb) {
   release_factor_bufs(slb);
   if (slb.M_HL_i8) cudaFree(slb.M_HL_i8);
   if (slb.h_M_HL_i8) std::free(slb.h_M_HL_i8);
+  if (slb.M_HL_q16) cudaFree(slb.M_HL_q16);
+  if (slb.h_M_HL_q16) std::free(slb.h_M_HL_q16);
   if (slb.d_scale_HL) cudaFree(slb.d_scale_HL);
   if (slb.owns_lt && slb.lt) cublasLtDestroy(slb.lt);
   slb = SymLBlockLU{};
@@ -688,6 +977,9 @@ inline bool init(
   slb.n_H = n_H;
   slb.maxlocal = maxlocal;
   slb.tau = tau;
+  slb.schur_mode = env_schur_mode();
+  slb.q_max = (slb.schur_mode == SYM_SCHUR_OZAKI2_CRT4) ? 1023
+            : ((slb.schur_mode == SYM_SCHUR_OZAKI2_CRT3) ? 255 : 127);
   slb.K_pad = (n_H > 0) ? align64(2 * n_H) : 0;
   slb.n_L_pad = align64(n_L);
   slb.stream = stream;
@@ -749,7 +1041,8 @@ inline bool init(
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
   const size_t raw_rows = static_cast<size_t>(std::max(n_L, n_H));
-  const size_t m_hl_bytes = (n_H > 0) ? (static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad)) : 0;
+  const size_t elem_bytes = (slb.schur_mode == SYM_SCHUR_INT8_1) ? sizeof(int8_t) : sizeof(int16_t);
+  const size_t m_hl_bytes = (n_H > 0) ? (static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad) * elem_bytes) : 0;
   const size_t aux_est =
       (raw_rows + static_cast<size_t>(n_H)) * static_cast<size_t>(maxlocal) * sizeof(cuComplex) +
       (static_cast<size_t>(n_L) + static_cast<size_t>(n_H)) * 48ULL + (64ULL << 20);
@@ -757,7 +1050,10 @@ inline bool init(
   std::vector<size_t> blk_off_tmp;
   std::vector<int> blk_ld_tmp;
   int chosen_nb = 512;
-  {
+  const char *env_nb = std::getenv("MSSPEC_V2_SYM_NB");
+  if (env_nb && std::strcmp(env_nb, "256") == 0) {
+    chosen_nb = 256;
+  } else {
     const size_t s512 = calc_sym_elems(512, blk_off_tmp, blk_ld_tmp) * sizeof(__half2);
     const size_t ws512 = static_cast<size_t>(std::max(0, n_L - 512)) * 512ULL * 36ULL;
     if (s512 + ws512 + (96ULL << 20) > free_b) chosen_nb = 256;
@@ -786,13 +1082,24 @@ inline bool init(
       cudaMalloc(reinterpret_cast<void **>(&slb.d_L_wright), static_cast<size_t>(n_L) * sizeof(cuComplex)) == cudaSuccess;
 
   if (ok && n_H > 0) {
-    if (slb.stream_mhl) {
-      slb.h_M_HL_i8 = static_cast<int8_t *>(std::calloc(m_hl_bytes, 1));
-      ok = (slb.h_M_HL_i8 != nullptr) &&
-           cudaMalloc(reinterpret_cast<void **>(&slb.d_M_HL_col),
-                      static_cast<size_t>(slb.K_pad) * static_cast<size_t>(maxlocal)) == cudaSuccess;
+    if (slb.schur_mode == SYM_SCHUR_INT8_1) {
+      if (slb.stream_mhl) {
+        slb.h_M_HL_i8 = static_cast<int8_t *>(std::calloc(m_hl_bytes, 1));
+        ok = (slb.h_M_HL_i8 != nullptr) &&
+             cudaMalloc(reinterpret_cast<void **>(&slb.d_M_HL_col),
+                        static_cast<size_t>(slb.K_pad) * static_cast<size_t>(maxlocal)) == cudaSuccess;
+      } else {
+        ok = cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_i8), m_hl_bytes) == cudaSuccess;
+      }
     } else {
-      ok = cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_i8), m_hl_bytes) == cudaSuccess;
+      if (slb.stream_mhl) {
+        slb.h_M_HL_q16 = static_cast<int16_t *>(std::calloc(m_hl_bytes, 1));
+        ok = (slb.h_M_HL_q16 != nullptr) &&
+             cudaMalloc(reinterpret_cast<void **>(&slb.d_M_HL_q16_col),
+                        static_cast<size_t>(slb.K_pad) * static_cast<size_t>(maxlocal) * sizeof(int16_t)) == cudaSuccess;
+      } else {
+        ok = cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_q16), m_hl_bytes) == cudaSuccess;
+      }
     }
     ok = ok &&
         cudaMalloc(reinterpret_cast<void **>(&slb.d_scale_HL), static_cast<size_t>(slb.n_L_pad) * sizeof(float)) == cudaSuccess &&
@@ -857,6 +1164,10 @@ inline bool init(
         if (slb.M_HL_i8) {
           ok = cudaMemsetAsync(slb.M_HL_i8 + static_cast<size_t>(n_L) * static_cast<size_t>(slb.K_pad),
                                0, pad_cols * static_cast<size_t>(slb.K_pad), stream) == cudaSuccess;
+        }
+        if (ok && slb.M_HL_q16) {
+          ok = cudaMemsetAsync(slb.M_HL_q16 + static_cast<size_t>(n_L) * static_cast<size_t>(slb.K_pad),
+                               0, pad_cols * static_cast<size_t>(slb.K_pad) * sizeof(int16_t), stream) == cudaSuccess;
         }
         ok = ok && cudaMemsetAsync(slb.d_scale_HL + n_L, 0, pad_cols * sizeof(float), stream) == cudaSuccess;
       }
@@ -964,7 +1275,34 @@ inline bool assemble_atom_columns(
         slb.n_H, absorber,
         slb.d_H_atom, slb.d_H_m, slb.d_H_partner, slb.d_H_wleft,
         d_lm, d_lp, d_ls, slb.d_L_wright, slb.d_tile_raw, slb.d_tile_HL);
-    if (slb.stream_mhl) {
+    if (slb.schur_mode != SYM_SCHUR_INT8_1) {
+      if (slb.stream_mhl) {
+        k_quant_HL_cols_q16_contig<<<nc_L, 256, 0, slb.stream>>>(
+            slb.n_H, nc_L, slb.K_pad, slb.q_max, slb.d_tile_HL, d_ls, slb.d_M_HL_q16_col, slb.d_scale_HL);
+        bool contig = true;
+        for (int k = 0; k < nc_L; ++k) {
+          if (l_s[k] != l_s[0] + k) { contig = false; break; }
+        }
+        if (contig) {
+          if (cudaMemcpyAsync(slb.h_M_HL_q16 + static_cast<size_t>(l_s[0]) * static_cast<size_t>(slb.K_pad),
+                              slb.d_M_HL_q16_col,
+                              static_cast<size_t>(nc_L) * static_cast<size_t>(slb.K_pad) * sizeof(int16_t),
+                              cudaMemcpyDeviceToHost, slb.stream) != cudaSuccess)
+            return false;
+        } else {
+          for (int k = 0; k < nc_L; ++k) {
+            if (cudaMemcpyAsync(slb.h_M_HL_q16 + static_cast<size_t>(l_s[k]) * static_cast<size_t>(slb.K_pad),
+                                slb.d_M_HL_q16_col + static_cast<size_t>(k) * static_cast<size_t>(slb.K_pad),
+                                static_cast<size_t>(slb.K_pad) * sizeof(int16_t),
+                                cudaMemcpyDeviceToHost, slb.stream) != cudaSuccess)
+              return false;
+          }
+        }
+      } else {
+        k_quant_HL_cols_q16<<<nc_L, 256, 0, slb.stream>>>(
+            slb.n_H, nc_L, slb.K_pad, slb.q_max, slb.d_tile_HL, d_ls, slb.M_HL_q16, slb.d_scale_HL);
+      }
+    } else if (slb.stream_mhl) {
       k_quant_HL_cols_contig<<<nc_L, 256, 0, slb.stream>>>(
           slb.n_H, nc_L, slb.K_pad, slb.d_tile_HL, d_ls, slb.d_M_HL_col, slb.d_scale_HL);
       bool contig = true;
@@ -1005,6 +1343,11 @@ inline bool compute_sym_schur(
   const int n_H = slb.n_H;
   const int K_pad = slb.K_pad;
   cudaStream_t stream = slb.stream;
+  const bool ozaki_rns = (slb.schur_mode != SYM_SCHUR_INT8_1);
+  const int n_mods = (slb.schur_mode == SYM_SCHUR_OZAKI2_CRT3) ? 3 : ((slb.schur_mode == SYM_SCHUR_OZAKI2_CRT4) ? 4 : 1);
+  static constexpr int kMods3[3] = {251, 253, 255};
+  static constexpr int kMods4[4] = {247, 251, 253, 255};
+  const int *mods = (n_mods == 3) ? kMods3 : kMods4;
 
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
@@ -1012,17 +1355,23 @@ inline bool compute_sym_schur(
   int strip_rows_max = 256;
   int wc_max = std::min(512, align64(n_L));
   bool found_cfg = false;
-  for (int cand_wc : {slb.stream_mhl ? 2048 : 1024, 1024, 512}) {
+  for (int cand_wc : {(slb.stream_mhl && !ozaki_rns) ? 2048 : 1024, 1024, 512, 256}) {
     const int wc_eff = std::min(cand_wc, align64(n_L));
-    for (int cand_sr : {SymLBlockLU::kMaxStripRows, 1024, 512, 256}) {
+    for (int cand_sr : {SymLBlockLU::kMaxStripRows, 1024, 512, 256, 128}) {
       const int sr_eff = std::min(cand_sr, n_L);
       const int m_pad = align64(2 * sr_eff);
-      const size_t stream_extra = slb.stream_mhl
-          ? (static_cast<size_t>(K_pad) * (static_cast<size_t>(wc_eff) + static_cast<size_t>(sr_eff)))
-          : 0;
+      size_t stream_extra = 0;
+      if (ozaki_rns) {
+        stream_extra = static_cast<size_t>(K_pad) * static_cast<size_t>(align64(wc_eff));
+        if (slb.stream_mhl) {
+          stream_extra += static_cast<size_t>(K_pad) * (static_cast<size_t>(wc_eff) + static_cast<size_t>(sr_eff)) * sizeof(int16_t);
+        }
+      } else if (slb.stream_mhl) {
+        stream_extra = static_cast<size_t>(K_pad) * (static_cast<size_t>(wc_eff) + static_cast<size_t>(sr_eff));
+      }
       const size_t need = stream_extra +
                           static_cast<size_t>(K_pad) * static_cast<size_t>(m_pad) +
-                          static_cast<size_t>(m_pad) * static_cast<size_t>(wc_eff) * sizeof(int32_t);
+                          static_cast<size_t>(n_mods) * static_cast<size_t>(m_pad) * static_cast<size_t>(wc_eff) * sizeof(int32_t);
       if (need <= strip_budget) {
         strip_rows_max = cand_sr;
         wc_max = wc_eff;
@@ -1036,22 +1385,43 @@ inline bool compute_sym_schur(
   const int n_strips = (n_L + strip_rows_max - 1) / strip_rows_max;
   const int strip_cap = (n_L + n_strips - 1) / n_strips;
   const int M_strip_max = align64(2 * strip_cap);
+  const int N_pad_max = align64(wc_max);
 
   int8_t *d_MLT_i8 = nullptr, *d_B_col = nullptr, *d_A_strip = nullptr;
+  int16_t *d_B_q16 = nullptr, *d_A_q16 = nullptr;
   int32_t *d_acc = nullptr;
+  int32_t *d_acc_rns[4] = {nullptr, nullptr, nullptr, nullptr};
   auto cleanup = [&]() {
     if (d_acc) cudaFree(d_acc);
+    for (int m = 0; m < 4; ++m) if (d_acc_rns[m]) cudaFree(d_acc_rns[m]);
     if (d_MLT_i8) cudaFree(d_MLT_i8);
     if (d_A_strip) cudaFree(d_A_strip);
     if (d_B_col) cudaFree(d_B_col);
+    if (d_A_q16) cudaFree(d_A_q16);
+    if (d_B_q16) cudaFree(d_B_q16);
   };
 
   bool ok =
-      cudaMalloc(reinterpret_cast<void **>(&d_MLT_i8), static_cast<size_t>(K_pad) * static_cast<size_t>(M_strip_max)) == cudaSuccess &&
-      cudaMalloc(reinterpret_cast<void **>(&d_acc), static_cast<size_t>(M_strip_max) * static_cast<size_t>(wc_max) * sizeof(int32_t)) == cudaSuccess;
-  if (ok && slb.stream_mhl) {
-    ok = cudaMalloc(reinterpret_cast<void **>(&d_B_col), static_cast<size_t>(K_pad) * static_cast<size_t>(wc_max)) == cudaSuccess &&
-         cudaMalloc(reinterpret_cast<void **>(&d_A_strip), static_cast<size_t>(K_pad) * static_cast<size_t>(strip_cap)) == cudaSuccess;
+      cudaMalloc(reinterpret_cast<void **>(&d_MLT_i8), static_cast<size_t>(K_pad) * static_cast<size_t>(M_strip_max)) == cudaSuccess;
+  if (ok && ozaki_rns) {
+    ok = cudaMalloc(reinterpret_cast<void **>(&d_B_col), static_cast<size_t>(K_pad) * static_cast<size_t>(N_pad_max)) == cudaSuccess;
+    for (int m = 0; m < n_mods && ok; ++m) {
+      ok = cudaMalloc(reinterpret_cast<void **>(&d_acc_rns[m]),
+                      static_cast<size_t>(M_strip_max) * static_cast<size_t>(N_pad_max) * sizeof(int32_t)) == cudaSuccess;
+    }
+    if (ok && slb.stream_mhl) {
+      ok = cudaMalloc(reinterpret_cast<void **>(&d_B_q16),
+                      static_cast<size_t>(K_pad) * static_cast<size_t>(wc_max) * sizeof(int16_t)) == cudaSuccess &&
+           cudaMalloc(reinterpret_cast<void **>(&d_A_q16),
+                      static_cast<size_t>(K_pad) * static_cast<size_t>(strip_cap) * sizeof(int16_t)) == cudaSuccess;
+    }
+  } else if (ok) {
+    ok = cudaMalloc(reinterpret_cast<void **>(&d_acc),
+                    static_cast<size_t>(M_strip_max) * static_cast<size_t>(N_pad_max) * sizeof(int32_t)) == cudaSuccess;
+    if (ok && slb.stream_mhl) {
+      ok = cudaMalloc(reinterpret_cast<void **>(&d_B_col), static_cast<size_t>(K_pad) * static_cast<size_t>(N_pad_max)) == cudaSuccess &&
+           cudaMalloc(reinterpret_cast<void **>(&d_A_strip), static_cast<size_t>(K_pad) * static_cast<size_t>(strip_cap)) == cudaSuccess;
+    }
   }
   if (!ok) {
     cudaGetLastError();
@@ -1071,7 +1441,83 @@ inline bool compute_sym_schur(
   int cm_full = 0, cn_full = 0, cm_tail = 0, cn_tail = 0;
   cublasLtMatmulAlgo_t algo_full{}, algo_tail{};
 
-  if (slb.stream_mhl) {
+  if (ozaki_rns) {
+    const int n_pairs = K_pad / 2;
+    for (int c0 = 0; c0 < n_L; c0 += wc_max) {
+      const int wc = std::min(wc_max, n_L - c0);
+      const int N_pad = align64(wc);
+      const int16_t *B_q16_ptr = slb.M_HL_q16;
+      int B_cstart = c0;
+      if (slb.stream_mhl) {
+        if (cudaMemcpyAsync(d_B_q16,
+                            slb.h_M_HL_q16 + static_cast<size_t>(c0) * static_cast<size_t>(K_pad),
+                            static_cast<size_t>(wc) * static_cast<size_t>(K_pad) * sizeof(int16_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+          cleanup();
+          return false;
+        }
+        B_q16_ptr = d_B_q16;
+        B_cstart = 0;
+      }
+
+      for (int i0 = c0; i0 < n_L; i0 += strip_cap) {
+        const int m_rows = std::min(strip_cap, n_L - i0);
+        if (m_rows <= 0) break;
+        const int M_strip = align64(2 * m_rows);
+        const int16_t *A_q16_ptr = slb.M_HL_q16;
+        int A_istart = i0;
+        if (slb.stream_mhl) {
+          if (cudaMemcpyAsync(d_A_q16,
+                              slb.h_M_HL_q16 + static_cast<size_t>(i0) * static_cast<size_t>(K_pad),
+                              static_cast<size_t>(m_rows) * static_cast<size_t>(K_pad) * sizeof(int16_t),
+                              cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            cleanup();
+            return false;
+          }
+          A_q16_ptr = d_A_q16;
+          A_istart = 0;
+        }
+
+        const int n_col_blocks = m_rows + std::max(0, M_strip - 2 * m_rows);
+        const dim3 bgrid((n_pairs + 255) / 256, N_pad);
+        const dim3 pgrid((n_pairs + 255) / 256, n_col_blocks);
+        const bool is_full = (N_pad == wc_max);
+
+        for (int m_idx = 0; m_idx < n_mods; ++m_idx) {
+          const int mod_val = mods[m_idx];
+          k_extract_rns_cols_q16<<<bgrid, 256, 0, stream>>>(
+              n_H, B_cstart, wc, N_pad, K_pad, mod_val, B_q16_ptr, d_B_col);
+          k_pack_MLT_rns_strip_q16<<<pgrid, 256, 0, stream>>>(
+              n_H, A_istart, m_rows, K_pad, M_strip, mod_val, A_q16_ptr, d_MLT_i8);
+          if (cudaGetLastError() != cudaSuccess) {
+            cleanup();
+            return false;
+          }
+          const bool gemm_ok = is_full
+              ? lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
+                                            d_MLT_i8, d_B_col, d_acc_rns[m_idx],
+                                            has_cached_full, cm_full, cn_full, algo_full)
+              : lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
+                                            d_MLT_i8, d_B_col, d_acc_rns[m_idx],
+                                            has_cached_tail, cm_tail, cn_tail, algo_tail);
+          if (!gemm_ok) {
+            cleanup();
+            return false;
+          }
+        }
+
+        const dim3 dgrid(static_cast<unsigned int>((m_rows + 255) / 256), static_cast<unsigned int>(wc));
+        k_crt_dequant_sub_sym_sll<<<dgrid, 256, 0, stream>>>(
+            n_L, slb.nb, i0, m_rows, c0, wc, M_strip, n_mods,
+            d_acc_rns[0], d_acc_rns[1], d_acc_rns[2], (n_mods == 4) ? d_acc_rns[3] : nullptr,
+            slb.d_scale_HL, slb.d_blk_off, slb.d_blk_ld, slb.S_LL_lower);
+        if (cudaGetLastError() != cudaSuccess) {
+          cleanup();
+          return false;
+        }
+      }
+    }
+  } else if (slb.stream_mhl) {
     for (int c0 = 0; c0 < n_L; c0 += wc_max) {
       const int wc = std::min(wc_max, n_L - c0);
       const int N_pad = align64(wc);
@@ -1175,23 +1621,36 @@ inline bool compute_sym_schur(
   cleanup();
   if (sync_err != cudaSuccess) return false;
 
-  // Offload M_HL_i8 to host RAM when remaining VRAM cannot hold factor_sym_ldlt (~36 * n_L * nb + 64 MiB).
-  if (slb.n_H > 0 && slb.M_HL_i8) {
+  // Offload M_HL_i8 or M_HL_q16 to host RAM when remaining VRAM cannot hold factor_sym_ldlt (~36 * n_L * nb + 64 MiB).
+  if (slb.n_H > 0 && (slb.M_HL_i8 || slb.M_HL_q16)) {
     size_t fb_after = 0, tb_after = 0;
     if (cudaMemGetInfo(&fb_after, &tb_after) == cudaSuccess) {
       const size_t max_mr_est = static_cast<size_t>(std::max(0, n_L - slb.nb));
       const size_t factor_ws_est = max_mr_est * static_cast<size_t>(slb.nb) * 36ULL + (64ULL << 20);
       if (fb_after < factor_ws_est) {
-        slb.m_hl_bytes = static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad);
-        slb.h_M_HL_i8 = static_cast<int8_t *>(std::malloc(slb.m_hl_bytes));
-        if (!slb.h_M_HL_i8) return false;
-        if (cudaMemcpy(slb.h_M_HL_i8, slb.M_HL_i8, slb.m_hl_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-          std::free(slb.h_M_HL_i8);
-          slb.h_M_HL_i8 = nullptr;
-          return false;
+        if (slb.M_HL_q16) {
+          slb.m_hl_bytes = static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad) * sizeof(int16_t);
+          slb.h_M_HL_q16 = static_cast<int16_t *>(std::malloc(slb.m_hl_bytes));
+          if (!slb.h_M_HL_q16) return false;
+          if (cudaMemcpy(slb.h_M_HL_q16, slb.M_HL_q16, slb.m_hl_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::free(slb.h_M_HL_q16);
+            slb.h_M_HL_q16 = nullptr;
+            return false;
+          }
+          cudaFree(slb.M_HL_q16);
+          slb.M_HL_q16 = nullptr;
+        } else if (slb.M_HL_i8) {
+          slb.m_hl_bytes = static_cast<size_t>(slb.K_pad) * static_cast<size_t>(slb.n_L_pad);
+          slb.h_M_HL_i8 = static_cast<int8_t *>(std::malloc(slb.m_hl_bytes));
+          if (!slb.h_M_HL_i8) return false;
+          if (cudaMemcpy(slb.h_M_HL_i8, slb.M_HL_i8, slb.m_hl_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::free(slb.h_M_HL_i8);
+            slb.h_M_HL_i8 = nullptr;
+            return false;
+          }
+          cudaFree(slb.M_HL_i8);
+          slb.M_HL_i8 = nullptr;
         }
-        cudaFree(slb.M_HL_i8);
-        slb.M_HL_i8 = nullptr;
       }
     }
   }
@@ -1618,6 +2077,58 @@ inline bool solve_sym_lblock(SymLBlockLU &slb, cuComplex *dev_XL, int nrhs) {
 inline bool backsub_XH(SymLBlockLU &slb, const cuComplex *dev_XL, cuComplex *dev_XH, int nrhs) {
   if (slb.n_H <= 0) return true;
   const int grid = (slb.n_H + 127) / 128;
+
+  if (slb.schur_mode != SYM_SCHUR_INT8_1) {
+    if (!slb.M_HL_q16 && slb.h_M_HL_q16) {
+      size_t free_b = 0, total_b = 0;
+      cudaMemGetInfo(&free_b, &total_b);
+      if (slb.m_hl_bytes + (64ULL << 20) <= free_b) {
+        if (cudaMalloc(reinterpret_cast<void **>(&slb.M_HL_q16), slb.m_hl_bytes) != cudaSuccess)
+          return false;
+        if (cudaMemcpyAsync(slb.M_HL_q16, slb.h_M_HL_q16, slb.m_hl_bytes,
+                            cudaMemcpyHostToDevice, slb.stream) != cudaSuccess)
+          return false;
+      } else {
+        const int chunk_cols = 2048;
+        int16_t *d_chunk = nullptr;
+        if (cudaMalloc(reinterpret_cast<void **>(&d_chunk),
+                       static_cast<size_t>(chunk_cols) * static_cast<size_t>(slb.K_pad) * sizeof(int16_t)) != cudaSuccess)
+          return false;
+        for (int c0 = 0; c0 < slb.n_L; c0 += chunk_cols) {
+          const int jc = std::min(chunk_cols, slb.n_L - c0);
+          if (cudaMemcpyAsync(d_chunk,
+                              slb.h_M_HL_q16 + static_cast<size_t>(c0) * static_cast<size_t>(slb.K_pad),
+                              static_cast<size_t>(jc) * static_cast<size_t>(slb.K_pad) * sizeof(int16_t),
+                              cudaMemcpyHostToDevice, slb.stream) != cudaSuccess) {
+            cudaFree(d_chunk);
+            return false;
+          }
+          const int accum = (c0 > 0) ? 1 : 0;
+          for (int r0 = 0; r0 < nrhs; r0 += 16) {
+            const int rchunk = std::min(16, nrhs - r0);
+            k_backsub_sym_XH_q16<<<grid, 128, 0, slb.stream>>>(
+                slb.n_H, slb.n_L, c0, jc, slb.K_pad, rchunk, r0, accum,
+                d_chunk, slb.d_scale_HL, dev_XL, dev_XH);
+            if (cudaGetLastError() != cudaSuccess) {
+              cudaFree(d_chunk);
+              return false;
+            }
+          }
+        }
+        const bool ok = cudaStreamSynchronize(slb.stream) == cudaSuccess;
+        cudaFree(d_chunk);
+        return ok;
+      }
+    }
+    for (int r0 = 0; r0 < nrhs; r0 += 16) {
+      const int rchunk = std::min(16, nrhs - r0);
+      k_backsub_sym_XH_q16<<<grid, 128, 0, slb.stream>>>(
+          slb.n_H, slb.n_L, 0, slb.n_L, slb.K_pad, rchunk, r0, 0,
+          slb.M_HL_q16, slb.d_scale_HL, dev_XL, dev_XH);
+      if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    return cudaStreamSynchronize(slb.stream) == cudaSuccess;
+  }
 
   if (!slb.M_HL_i8 && slb.h_M_HL_i8) {
     size_t free_b = 0, total_b = 0;

@@ -2271,7 +2271,7 @@ extern "C" int phagen_plot_cache_enabled(void) {
 }
 
 extern "C" int phagen_skip_plot_enabled(void) {
-    return env_is_true("MSSPEC_PHAGEN_SKIP_PLOT") ? 1 : 0;
+    return env_is_false("MSSPEC_PHAGEN_SKIP_PLOT") ? 0 : 1;
 }
 
 extern "C" int phagen_vxc_compact_enabled(void) {
@@ -4214,29 +4214,11 @@ extern "C" void phagen_fast_try_(int *ifast_handled) {
     const size_t gpu_vram_limit_bytes = parse_gpu_vram_limit_bytes();
     const bool gpu_avail = (phagen_gpu_is_built() == 1) &&
                            (phagen_gpu_device_available(nullptr, nullptr) == 1);
+    // Remove Smart Auto fallback heuristic: GPU-first whenever CUDA device is built & usable,
+    // with explicit CPU (0/cpu) and Hybrid (hybrid) overrides via MSSPEC_PHAGEN_GPU.
     int backend_req_mode = raw_backend_req;
     if (backend_req_mode == 0) {
-        if (!gpu_avail) {
-            backend_req_mode = 1;
-        } else if (precision_mode == PHAGEN_PRECISION_SINGLE) {
-            backend_req_mode = 2;
-        } else if (phagen_gpu_has_fast_fp64() == 1) {
-            backend_req_mode = (n_envs < 32 && static_cast<size_t>(kxe) * n_envs < 64) ? 1 : 2;
-        } else {
-            const size_t est_tasks = static_cast<size_t>(kxe) * static_cast<size_t>(n_envs);
-            const int omp_thr = omp_get_max_threads();
-            if (n_envs < 128 && est_tasks < 512) {
-                backend_req_mode = (omp_thr >= 2)
-                    ? 1
-                    : ((precision_mode == PHAGEN_PRECISION_MIXED && (n_envs >= 24 || est_tasks >= 64))
-                        ? 2
-                        : ((n_envs >= 64 || est_tasks >= 128) ? 3 : 1));
-            } else {
-                backend_req_mode = (omp_thr >= 2)
-                    ? 3
-                    : ((precision_mode == PHAGEN_PRECISION_MIXED) ? 2 : 3);
-            }
-        }
+        backend_req_mode = gpu_avail ? 2 : 1;
     }
     const bool allow_gpu = (backend_req_mode != 1) && gpu_avail;
 
