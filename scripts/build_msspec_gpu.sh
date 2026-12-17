@@ -69,6 +69,7 @@ for pattern in \
     "$REPO/src/solver/msspec_v2_gpu.cu" \
     "$REPO/src/solver/half_lu.cuh" \
     "$REPO/src/solver/lblock_lu.cuh" \
+    "$REPO/src/solver/sym_lblock_lu.cuh" \
     '$(NVCC) $(GPU_NVCC_FLAGS) -c' \
     '-lcublasLt' \
     '$(MAGMA_LINK_FLAGS) -lcudart'; do

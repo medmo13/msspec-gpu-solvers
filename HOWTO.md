@@ -53,11 +53,11 @@ Pick the matching `GPU_NVCC_FLAGS` architecture flag from `compute_cap`:
 
 ## Step 3: Compile GPU-Enabled MsSpec
 
-`scripts/build_msspec_gpu.sh` copies `$MSSPEC_STOCK_ROOT` into a fresh output directory `$MSSPEC_GPU_ROOT`, applies `patches/msspec_gpu.patch`, wires `src/solver/{msspec_v2_gpu.cu,half_lu.cuh,lblock_lu.cuh}`, compiles the `phagen` and `spec` modules, and verifies the exported GPU symbols.
+`scripts/build_msspec_gpu.sh` copies `$MSSPEC_STOCK_ROOT` into a fresh output directory `$MSSPEC_GPU_ROOT`, applies `patches/msspec_gpu.patch`, wires `src/solver/{msspec_v2_gpu.cu,half_lu.cuh,lblock_lu.cuh,sym_lblock_lu.cuh}`, compiles the `phagen` and `spec` modules, and verifies the exported GPU symbols.
 
 ### Option A: CUDA-only build (`NO_MAGMA=1`, recommended for quick setup / CUDA 13.x)
 
-No MAGMA installation is required. Keeps `lblock_fp16_int8`, `fp16_lu`, `fp16_lu_refined`, `cusolver_unrefined`, and `cusolver_refined`.
+No MAGMA installation is required. Keeps `sym_lblock_fp16_int8`, `sym_fp16_ldlt`, `lblock_fp16_int8`, `fp16_lu`, `fp16_lu_refined`, `cusolver_unrefined`, and `cusolver_refined`.
 
 Example for **RTX 5070 Ti (`sm_120`)** with CUDA under `/usr/local/cuda`:
 
@@ -146,7 +146,9 @@ MSSPEC_V2_GPU_METHOD=lblock_fp16_int8 \
 ```
 
 Available values for `MSSPEC_V2_GPU_METHOD`:
-- **`lblock_fp16_int8`** — Fastest and lowest VRAM: $\ell$-partitioned 2×2 block FP16/INT8 LU (`MSSPEC_V2_LBLOCK_TAU` defaults to `2.5e-2`; set `0` to fall back to uniform FP16 storage). Recommended default for `< 1%` diffraction accuracy.
+- **`sym_lblock_fp16_int8`** — Highest 4 GiB cluster capacity and lowest VRAM: Lean-4-certified complex-symmetric optical reciprocity gauge ($\widetilde{\mathbf{M}}^{\mathsf{T}}=\widetilde{\mathbf{M}}$) + packed lower block-column FP16/INT8 $LDL^{\mathsf{T}}$ (`2.92–3.44x` less VRAM vs `fp16_lu`, reaches `n = 45,980` Cu(111) inside `3,015 MiB` free VRAM on an idle 4 GiB RTX A500, `max|d| <= 0.25%` across `50–300 eV`, Pendry `R_P <= 1.33e-5`).
+- **`sym_fp16_ldlt`** — Full-matrix complex-symmetric packed lower FP16 $LDL^{\mathsf{T}}$ ($\tau_\ell = 0$, zero INT8 truncation).
+- **`lblock_fp16_int8`** — Unsymmetric $\ell$-partitioned 2×2 block FP16/INT8 LU (`MSSPEC_V2_LBLOCK_TAU` defaults to `2.5e-2`; set `0` to fall back to uniform FP16 storage).
 - **`fp16_lu`** — Uniform FP16-storage blocked LU (`4n^2` bytes) without refinement.
 - **`fp16_lu_refined`** — Uniform FP16-storage LU + FP64 iterative refinement (`< 0.001%` deviation from FP64 CPU).
 - **`cusolver_unrefined`**, **`cusolver_refined`** — FP32 cuSOLVER baselines (`8n^2` bytes + workspace).
@@ -190,6 +192,6 @@ See [`examples/README.md`](examples/README.md) for the full RTX A500 reference t
 - **Runtime exit code `3` with `MSSPEC_V2_GPU_FAILED magma_not_compiled`:**  
   Your build used `NO_MAGMA=1`, so `magma_*` methods are disabled. Use `lblock_fp16_int8`, `fp16_lu`, `fp16_lu_refined`, or `cusolver_*`, or rebuild without `NO_MAGMA=1`.
 - **Runtime exit code `3` with `half_lu_alloc:cudaErrorMemoryAllocation` or `lblock_compute_schur`:**  
-  The cluster exceeded free GPU VRAM for that method. Switch from `cusolver_*` to `fp16_lu`, or from `fp16_lu` to `lblock_fp16_int8` (which fits significantly higher $n$ in the same VRAM).
+  The cluster exceeded free GPU VRAM for that method. Switch from `cusolver_*` to `fp16_lu`, from `fp16_lu` to `lblock_fp16_int8`, or to `sym_lblock_fp16_int8` (which fits up to `n = 45,980` on a 4 GiB GPU).
 - **Important compiler / cluster scope note:**  
   Only the **`inversion`** algorithm (`_phd_mi_noso_nosp_nosym.so`: no spin-orbit, no spin polarization, no symmetry) is GPU-accelerated in this release.

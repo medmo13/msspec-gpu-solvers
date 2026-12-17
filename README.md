@@ -17,15 +17,25 @@
 
 `msspec-gpu-solvers` implements mixed-precision GPU dense linear solvers for the multiple-scattering matrix-inversion step $(\mathbf{I} - \mathbf{G}\mathbf{T})\mathbf{X} = \mathbf{B}$ in `MsSpec` photoelectron diffraction calculations.
 
-By partitioning angular-momentum blocks into low-$\ell$ FP16 and row-scaled high-$\ell$ INT8 representations (`lblock_fp16_int8`), or storing uniform blocked FP16 LU factors (`fp16_lu` / `fp16_lu_refined`) with optional FP64 iterative refinement, the solvers cut device memory footprint up to $4\times$ while harnessing Tensor-Core GEMM throughput and remaining directly comparable against `cuSOLVER` and `MAGMA` baselines.
+By exploiting a Lean-4-verified complex-symmetric optical reciprocity gauge ($\widetilde{\mathbf{M}}^{\mathsf{T}} = \widetilde{\mathbf{M}}$) together with packed lower block-column FP16/INT8 $LDL^{\mathsf{T}}$ factorization (`sym_lblock_fp16_int8`), partitioning angular-momentum blocks into low-$\ell$ FP16 and row-scaled high-$\ell$ INT8 representations (`lblock_fp16_int8`), or storing uniform blocked FP16 LU factors (`fp16_lu` / `fp16_lu_refined`) with optional FP64 iterative refinement, the solvers cut device memory footprint up to $3.44\times$ over `fp16_lu` ($2.35\text{--}2.55\times$ over `lblock_fp16_int8`) and reach up to $n = 45{,}980$ (`Cu(111)`, $380$ atoms, $150\;\mathrm{eV}$) on an idle $4\;\mathrm{GiB}$ GPU (`3,015 MiB` pre-run free) while harnessing Tensor-Core GEMM throughput and staying directly comparable against `cuSOLVER` and `MAGMA` baselines.
 
 ## Key Capabilities
 
 | Solver (`MSSPEC_V2_GPU_METHOD`) | Precision & Memory Layout | Notes |
 |---|---|---|
+| `sym_lblock_fp16_int8` | **Reciprocity-gauged complex-symmetric ($\widetilde{\mathbf{M}}^{\mathsf{T}} = \widetilde{\mathbf{M}}$) packed lower FP16/INT8 $LDL^{\mathsf{T}}$** | Eliminates $\mathbf{A}_{LH}$ & halves $n_L^3$ work; **2.92–3.44x less VRAM** vs `fp16_lu`, fits up to `n = 45,980` in `3,015 MiB` free VRAM (`max\|d\| <= 0.25%`, `R_P <= 1.33e-5`) |
+| `sym_fp16_ldlt` | Full-matrix complex-symmetric packed lower FP16 $LDL^{\mathsf{T}}$ ($\tau_\ell = 0$) | Exact $\tau_\ell = 0$ limit (`max\|d\| <= 2.62e-3`, `1.65–2.00x` less VRAM vs `fp16_lu`) |
 | `lblock_fp16_int8` | Angular-momentum partitioned $2\times 2$ block FP16 (low-$\ell$) + row-scaled INT8 (high-$\ell$) with `cuBLASLt` INT8 Tensor Core Schur updates | Cutoff controlled by `MSSPEC_V2_LBLOCK_TAU` (default `2.5e-2`) |
 | `fp16_lu` / `fp16_lu_refined` | Uniform FP16-storage blocked dense LU ($4n^2$ bytes device storage) without and with FP64 iterative refinement | Aliases: `own_unrefined`, `own_refined` |
 | Framework Baselines | `cusolver_refined`, `cusolver_unrefined`, `magma_refined`, `magma_unrefined`, `magma_host_refined`, `magma_host_unrefined` | Head-to-head accuracy and throughput baselines |
+
+## Formal Verification & Dedicated Idle 4 GiB RTX A500 Benchmarks
+
+- **Machine-Checked Lean 4 Proofs (`proofs/`):** [`ReciprocityGaugeProof.lean`](proofs/ReciprocityGaugeProof.lean) proves the complex-symmetric optical reciprocity gauge ($\widetilde{\mathbf{M}}^{\mathsf{T}} = \widetilde{\mathbf{M}}$), Schur-complement symmetry preservation, and strict storage savings ($< 2n^2$ entries), while [`SchurNeumannCertificateProof.lean`](proofs/SchurNeumannCertificateProof.lean) proves the $O(\tau^2)$ Schur–Neumann error bound and quadratic sub-$1\%$ diffraction observable certificate ($\varepsilon_{\mathrm{amp}} \le 0.0049 \Rightarrow 2\varepsilon + \varepsilon^2 < 1\%$), both with `0 sorry`.
+- **Dedicated Idle 4 GiB RTX A500 Results (`20` OpenBLAS threads, `3,015 MiB` free VRAM before solver allocation):**
+  - **20.9K–28.4K Surface & Deep-Buried (`d = 4–5`, polar & stereographic):** `sym_lblock_fp16_int8` lowers solver $\Delta\mathrm{VRAM}$ to `586–1,140 MiB` (`2.35–2.55x` less than `lblock_fp16_int8`, `2.92–3.44x` less than `fp16_lu`), cuts factorization + solve time to `0.862–2.247 s` (`1.22–1.37x` faster than `lblock_fp16_int8`, `2.58–3.91x` faster than optimized `fp16_lu`), and reaches `41.9x–77.2x` whole-process speed-up on large surface clusters (`71.5x–183.6x` on deep-buried emitters) vs multithreaded FP64 CPU.
+  - **Extended 4 GiB Ceiling Maxima:** Passes `n = 45,980` (`Cu(111)`, `150 eV`, `R = 12.5 A`, `2,364 MiB` $\Delta\mathrm{VRAM}$, `16.27 s` wall), `n = 44,567` (`W(110)`), `n = 42,767` (`Si(001)` `300 eV`), and `n = 41,999` (`Si(001)` `150 eV`).
+  - **50–300 eV Accuracy (`13` clusters):** `max|d| <= 2.50e-3` (`0.25%`) and 1D Pendry $R_P \le 1.33\times 10^{-5}$.
 
 ## Installation
 

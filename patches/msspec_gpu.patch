@@ -1745,7 +1745,7 @@ diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x outpu
 +
  include ../../../options.mk
 +
-+$(BUILDDIR)/msspec_v2_gpu.o: ../../../../../../src/solver/msspec_v2_gpu.cu ../../../../../../src/solver/half_lu.cuh ../../../../../../src/solver/lblock_lu.cuh
++$(BUILDDIR)/msspec_v2_gpu.o: ../../../../../../src/solver/msspec_v2_gpu.cu ../../../../../../src/solver/half_lu.cuh ../../../../../../src/solver/lblock_lu.cuh ../../../../../../src/solver/sym_lblock_lu.cuh
 +	mkdir -p $(dir $@)
 +	/usr/bin/nvcc -arch=sm_86 -O3 -Xcompiler=-fPIC -c $< -o $@
 diff -ruN -x .git -x build -x __pycache__ -x '*.so' -x '*.o' -x '*.mod' -x output a/msspec_python3/src/options.mk b/msspec_python3/src/options.mk

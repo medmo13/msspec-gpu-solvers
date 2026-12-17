@@ -61,6 +61,7 @@
 
 #include "half_lu.cuh"
 #include "lblock_lu.cuh"
+#include "sym_lblock_lu.cuh"
 
 #include <math.h>
 #include <pthread.h>
@@ -83,7 +84,8 @@ enum { V2_NONE = 0, V2_REFINED = 1, V2_UNREFINED = 2,
        V2_MAGMA_REFINED = 3, V2_MAGMA_UNREFINED = 4,
        V2_FP16_LU_REFINED = 5, V2_FP16_LU = 6,
        V2_MAGMA_HOST_REFINED = 7, V2_MAGMA_HOST_UNREFINED = 8,
-       V2_LBLOCK_FP16_INT8 = 9 };
+       V2_LBLOCK_FP16_INT8 = 9,
+       V2_SYM_LBLOCK_FP16_INT8 = 10, V2_SYM_FP16_LDLT = 11 };
 
 /* LAPACK cgetrs (OpenBLAS/reference LAPACK, Fortran linkage). trans_len is the hidden length of trans. */
 extern "C" void cgetrs_(const char *trans, const int *n, const int *nrhs,
@@ -126,6 +128,8 @@ static cuComplex *v2_host_matrix = NULL;  /* magma_host_*: FP32 matrix in pinned
 static half_lu::HalfLU v2_hl;          /* fp16_lu* / lblock_fp16_int8: FP16 matrix and blocked LU workspace */
 static lblock_lu::LBlockLU v2_lb;      /* l-partitioned 2x2 block LU (lblock_fp16_int8 only) */
 static int v2_lblock_active = 0;       /* 1 when lblock path is active for current matrix */
+static sym_lblock_lu::SymLBlockLU v2_sym_lb; /* complex-symmetric packed lower LDL^T + INT8 Schur */
+static int v2_sym_lblock_active = 0;   /* 1 when sym_lblock_fp16_int8 / sym_fp16_ldlt is active */
 static int v2_ready = 0;               /* 1 after a successful begin (replaces the v2_matrix test) */
 static int v2_tile_owned = 1;          /* 0 when v2_tile is NULL or aliased to v2_hl.panel */
 static int v2_async_build = 0;         /* double-buffered pinned async build (fp16_lu / lblock_fp16_int8) */
@@ -144,6 +148,8 @@ static int v2_parse_method(const char *name) {
   if (strcmp(name, "fp16_lu") == 0 || strcmp(name, "own_unrefined") == 0)
     return V2_FP16_LU;
   if (strcmp(name, "lblock_fp16_int8") == 0) return V2_LBLOCK_FP16_INT8;
+  if (strcmp(name, "sym_lblock_fp16_int8") == 0) return V2_SYM_LBLOCK_FP16_INT8;
+  if (strcmp(name, "sym_fp16_ldlt") == 0) return V2_SYM_FP16_LDLT;
   if (strcmp(name, "magma_host_refined") == 0) return V2_MAGMA_HOST_REFINED;
   if (strcmp(name, "magma_host_unrefined") == 0) return V2_MAGMA_HOST_UNREFINED;
   return V2_NONE;
@@ -160,11 +166,13 @@ static int v2_is_magma(int method) {
 
 static int v2_is_fp16_solver(int method) {
   return method == V2_FP16_LU_REFINED || method == V2_FP16_LU ||
-         method == V2_LBLOCK_FP16_INT8;
+         method == V2_LBLOCK_FP16_INT8 ||
+         method == V2_SYM_LBLOCK_FP16_INT8 || method == V2_SYM_FP16_LDLT;
 }
 
 static int v2_is_fp16_unrefined(int method) {
-  return method == V2_FP16_LU || method == V2_LBLOCK_FP16_INT8;
+  return method == V2_FP16_LU || method == V2_LBLOCK_FP16_INT8 ||
+         method == V2_SYM_LBLOCK_FP16_INT8 || method == V2_SYM_FP16_LDLT;
 }
 
 /* Methods whose tiles share one device pair set and keep their pair data on the host (V1 plan):
@@ -336,7 +344,8 @@ static int v2_init_gpu(void) {
         if (lay) cublasLtMatrixLayoutDestroy(lay);
         if (desc) cublasLtMatmulDescDestroy(desc);
       }
-      if (v2_init_method == V2_LBLOCK_FP16_INT8 && lblock_lu::env_tau() > 0.0) {
+      if ((v2_init_method == V2_LBLOCK_FP16_INT8 || v2_init_method == V2_SYM_LBLOCK_FP16_INT8) &&
+          lblock_lu::env_tau() > 0.0) {
         int32_t *wacc = NULL;
         if (cudaMalloc((void **)&wacc, (size_t)64 * 64 * sizeof(int32_t)) == cudaSuccess) {
           bool hc = false; int cm = 0, cn = 0; cublasLtMatmulAlgo_t calgo{};
@@ -414,6 +423,8 @@ static void v2_release(void) {
   half_lu::release(v2_hl);
   lblock_lu::release(v2_lb);
   v2_lblock_active = 0;
+  sym_lblock_lu::release(v2_sym_lb);
+  v2_sym_lblock_active = 0;
   if (v2_host_matrix) cudaFreeHost(v2_host_matrix);
   v2_host_matrix = NULL;
   if (v2_matrix) cudaFree(v2_matrix);
@@ -715,6 +726,9 @@ extern "C" void msspec_v2_gpu_begin_(
       v2_maxlocal <= 0)
     v2_fail("bad_dimensions", v2_n);
 
+  const int is_sym_method =
+      (v2_method == V2_SYM_LBLOCK_FP16_INT8 || v2_method == V2_SYM_FP16_LDLT) &&
+      !v2_cpu_build_requested;
   const double lblock_tau = (v2_method == V2_LBLOCK_FP16_INT8 && !v2_cpu_build_requested)
                                 ? lblock_lu::env_tau() : 0.0;
   v2_async_build = (v2_is_fp16_unrefined(v2_method) && !v2_cpu_build_requested);
@@ -727,7 +741,22 @@ extern "C" void msspec_v2_gpu_begin_(
 
   t0 = v2_now();
   v2_lblock_active = 0;
-  if (lblock_tau > 0.0) {
+  v2_sym_lblock_active = 0;
+  if (is_sym_method) {
+    const double sym_tau = (v2_method == V2_SYM_LBLOCK_FP16_INT8) ? lblock_lu::env_tau() : 0.0;
+    bool slb_act = false;
+    if (!sym_lblock_lu::init(v2_sym_lb, v2_n, v2_maxlocal, sym_tau,
+                             row_atom, row_l, row_m, row_gntcol, row_tlk,
+                             v2_stream, v2_blas, v2_lt, slb_act))
+      v2_fail("sym_lblock_lu_init", v2_n);
+    if (slb_act) {
+      v2_sym_lblock_active = 1;
+      v2_budget_req("sym_lblock_S_LL_fp16", v2_sym_lb.sym_elems * sizeof(__half2));
+      if (v2_sym_lb.n_H > 0)
+        v2_budget_req("sym_lblock_M_HL_i8", (size_t)v2_sym_lb.K_pad * (size_t)v2_sym_lb.n_L_pad);
+      v2_budget("sym_lblock_init", 0);
+    }
+  } else if (lblock_tau > 0.0) {
     bool lb_act = false;
     if (!lblock_lu::init(v2_lb, v2_n, v2_maxlocal, lblock_tau,
                          row_atom, row_l, row_m, row_gntcol, row_tlk,
@@ -741,8 +770,8 @@ extern "C" void msspec_v2_gpu_begin_(
       v2_budget("lblock_init", 0);
     }
   }
-  if (v2_lblock_active) {
-    /* half_lu workspace is deferred until after compute_schur frees A_LH_h16 */
+  if (v2_lblock_active || v2_sym_lblock_active) {
+    /* factorization workspace is deferred until after compute_schur */
   } else if (v2_is_fp16_solver(v2_method)) {
     /* FP16 matrix (4 n^2 bytes) and blocked LU workspace; no FP32 n x n matrix */
     if (!half_lu::alloc(v2_hl, v2_n, v2_stream, v2_blas, v2_lt))
@@ -785,7 +814,7 @@ extern "C" void msspec_v2_gpu_begin_(
                         (size_t)(lwork > 0 ? lwork : 1) * sizeof(cuComplex)),
              "cudaMalloc_work");
   }
-  if (v2_lblock_active) {
+  if (v2_lblock_active || v2_sym_lblock_active) {
     v2_tile = NULL;
     v2_tile_owned = 0;
   } else if (v2_is_fp16_solver(v2_method)) {
@@ -842,7 +871,7 @@ extern "C" void msspec_v2_gpu_begin_(
     v2_budget("own_pair_set", (v2_ny + v2_nh + v2_na) * sizeof(cuComplex));
   }
 
-  if (!v2_lblock_active) {
+  if (!v2_lblock_active && !v2_sym_lblock_active) {
     V2_CHECK(cudaMalloc((void **)&v2_row_atom, (size_t)v2_n * sizeof(int)),
              "cudaMalloc_row_atom");
     V2_CHECK(cudaMalloc((void **)&v2_row_l, (size_t)v2_n * sizeof(int)),
@@ -942,7 +971,12 @@ extern "C" void msspec_v2_gpu_column_(
     const int *dcl = (const int *)(slot->d_buf + v2_off_cl);
     const int *dcm = (const int *)(slot->d_buf + v2_off_cm);
     const int *dci = (const int *)(slot->d_buf + v2_off_ci);
-    if (v2_lblock_active) {
+    if (v2_sym_lblock_active) {
+      if (!sym_lblock_lu::assemble_atom_columns(
+              v2_sym_lb, s, col0, nc, *absorber, v2_nl, v2_ngaunt, v2_maxlocal,
+              col_l, col_m, col_ind, dy, dh, da, v2_gnt))
+        v2_fail_half("sym_lblock_assemble_async", v2_n);
+    } else if (v2_lblock_active) {
       if (!lblock_lu::assemble_atom_columns(
               v2_lb, s, col0, nc, *absorber, v2_nl, v2_ngaunt, v2_maxlocal,
               col_l, col_m, col_ind, dy, dh, da, v2_gnt))
@@ -1183,6 +1217,162 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
   const size_t count = (size_t)N * (size_t)R;
   const size_t count_bytes = count * sizeof(cuComplex);
   v2_budget("solve_start", 0);
+
+  if (v2_sym_lblock_active) {
+    const double t_lu0 = v2_now();
+    const int n_L = v2_sym_lb.n_L;
+    const int n_H = v2_sym_lb.n_H;
+    const size_t cnt_L = (size_t)n_L * (size_t)R;
+    const size_t cnt_H = (size_t)n_H * (size_t)R;
+    const double kInvSqrt2 = 0.7071067811865475244;
+
+    cuComplex *host_XL = (cuComplex *)malloc(cnt_L * sizeof(cuComplex));
+    cuDoubleComplex *host_BH = (n_H > 0) ? (cuDoubleComplex *)malloc(cnt_H * sizeof(cuDoubleComplex)) : NULL;
+    cuDoubleComplex *host_xtmp = (cuDoubleComplex *)malloc(count * sizeof(cuDoubleComplex));
+    if (host_XL == NULL || (n_H > 0 && host_BH == NULL) || host_xtmp == NULL)
+      v2_fail("malloc_sym_lblock_rhs", N);
+
+    // Forward reciprocity RHS gauge: B_tilde = diag(P / s) * (U * B)
+    for (int r = 0; r < R; ++r) {
+      const cuDoubleComplex *br = b + (size_t)r * (size_t)N;
+      cuComplex *bl = host_XL + (size_t)r * (size_t)n_L;
+      cuDoubleComplex *bh = (n_H > 0) ? (host_BH + (size_t)r * (size_t)n_H) : NULL;
+      for (int i = 0; i < N; ++i) {
+        const int m_i = v2_sym_lb.orig_m[i];
+        const int p_i = v2_sym_lb.orig_partner[i];
+        double ub_x = br[i].x, ub_y = br[i].y;
+        if (m_i != 0) {
+          const double sgn = ((abs(m_i) & 1) != 0) ? -1.0 : 1.0;
+          if (m_i > 0) {
+            ub_x = (br[p_i].x + sgn * br[i].x) * kInvSqrt2;
+            ub_y = (br[p_i].y + sgn * br[i].y) * kInvSqrt2;
+          } else {
+            const double dx = br[i].x - sgn * br[p_i].x;
+            const double dy = br[i].y - sgn * br[p_i].y;
+            ub_x = -dy * kInvSqrt2;
+            ub_y = dx * kInvSqrt2;
+          }
+        }
+        const cuDoubleComplex ps = v2_sym_lb.orig_P_over_s[i];
+        const double bx = ps.x * ub_x - ps.y * ub_y;
+        const double by = ps.x * ub_y + ps.y * ub_x;
+        const int sl = v2_sym_lb.slot[i];
+        if (sl >= 0) {
+          bl[sl] = make_cuComplex((float)bx, (float)by);
+        } else {
+          bh[-sl - 1] = make_cuDoubleComplex(bx, by);
+        }
+      }
+    }
+
+    cuComplex *dev_XL = NULL, *dev_XH = NULL;
+    V2_CHECK(cudaMalloc((void **)&dev_XL, cnt_L * sizeof(cuComplex)), "cudaMalloc_sym_xl");
+    V2_CHECK(cudaMemcpyAsync(dev_XL, host_XL, cnt_L * sizeof(cuComplex),
+                             cudaMemcpyHostToDevice, v2_stream), "memcpy_sym_bl");
+
+    const double t_sch0 = v2_now();
+    size_t schur_free = 0, schur_total = 0;
+    if (!sym_lblock_lu::compute_sym_schur(v2_sym_lb, &schur_free, &schur_total))
+      v2_fail_half("sym_lblock_compute_schur", N);
+    const double schur_s = v2_now() - t_sch0;
+    if (schur_total > 0) {
+      fprintf(stderr,
+              "MSSPEC_V2_GPU_BUDGET lblock_schur_peak bytes=0 free=%zu total=%zu free_drop=0 ntiles=0\n",
+              schur_free, schur_total);
+      fflush(stderr);
+    }
+
+    const double t_luL0 = v2_now();
+    if (!sym_lblock_lu::factor_sym_ldlt(v2_sym_lb))
+      v2_fail_half("sym_lblock_factor_ldlt", N);
+    v2_budget("sym_ldlt_all", 0);
+    if (!sym_lblock_lu::solve_sym_lblock(v2_sym_lb, dev_XL, R))
+      v2_fail_half("sym_lblock_solve_ldlt", N);
+    sym_lblock_lu::release_factor_bufs(v2_sym_lb);
+    const double luL_s = v2_now() - t_luL0;
+
+    const double t_bs0 = v2_now();
+    cuComplex *host_XH = NULL;
+    if (n_H > 0) {
+      host_XH = (cuComplex *)malloc(cnt_H * sizeof(cuComplex));
+      if (host_XH == NULL) v2_fail("malloc_sym_xh", N);
+      V2_CHECK(cudaMalloc((void **)&dev_XH, cnt_H * sizeof(cuComplex)), "cudaMalloc_sym_xh");
+      if (!sym_lblock_lu::backsub_XH(v2_sym_lb, dev_XL, dev_XH, R))
+        v2_fail_half("sym_lblock_backsub_xh", N);
+      V2_CHECK(cudaMemcpy(host_XH, dev_XH, cnt_H * sizeof(cuComplex),
+                          cudaMemcpyDeviceToHost), "memcpy_sym_xh");
+    }
+    V2_CHECK(cudaMemcpy(host_XL, dev_XL, cnt_L * sizeof(cuComplex),
+                        cudaMemcpyDeviceToHost), "memcpy_sym_xl");
+
+    // Unpermute, undo diag(P / s) -> multiply by (s / P), then apply exact U^H
+    for (int r = 0; r < R; ++r) {
+      cuDoubleComplex *xt = host_xtmp + (size_t)r * (size_t)N;
+      const cuComplex *xl = host_XL + (size_t)r * (size_t)n_L;
+      for (int i = 0; i < n_L; ++i) {
+        const int orig = v2_sym_lb.perm_L[i];
+        const cuDoubleComplex sp = v2_sym_lb.orig_s_over_P[orig];
+        const double vx = (double)xl[i].x, vy = (double)xl[i].y;
+        xt[orig] = make_cuDoubleComplex(sp.x * vx - sp.y * vy, sp.x * vy + sp.y * vx);
+      }
+      if (n_H > 0) {
+        const cuComplex *xh = host_XH + (size_t)r * (size_t)n_H;
+        const cuDoubleComplex *bh = host_BH + (size_t)r * (size_t)n_H;
+        for (int q = 0; q < n_H; ++q) {
+          const int orig = v2_sym_lb.perm_H[q];
+          const cuDoubleComplex sp = v2_sym_lb.orig_s_over_P[orig];
+          const double vx = (double)xh[q].x + bh[q].x;
+          const double vy = (double)xh[q].y + bh[q].y;
+          xt[orig] = make_cuDoubleComplex(sp.x * vx - sp.y * vy, sp.x * vy + sp.y * vx);
+        }
+      }
+      cuDoubleComplex *xr = x + (size_t)r * (size_t)N;
+      for (int i = 0; i < N; ++i) {
+        const int m_i = v2_sym_lb.orig_m[i];
+        const int p_i = v2_sym_lb.orig_partner[i];
+        if (m_i == 0) {
+          xr[i] = xt[i];
+        } else if (m_i < 0) {
+          // (U^H * v)_neg = (v_pos - i * v_neg) / sqrt(2)
+          const cuDoubleComplex vi = xt[i], vp = xt[p_i];
+          xr[i] = make_cuDoubleComplex((vp.x + vi.y) * kInvSqrt2, (vp.y - vi.x) * kInvSqrt2);
+        } else {
+          // (U^H * v)_pos = (-1)^m * (v_pos + i * v_neg) / sqrt(2)
+          const double sgn = ((abs(m_i) & 1) != 0) ? -1.0 : 1.0;
+          const cuDoubleComplex vi = xt[i], vp = xt[p_i];
+          xr[i] = make_cuDoubleComplex(sgn * (vi.x - vp.y) * kInvSqrt2,
+                                       sgn * (vi.y + vp.x) * kInvSqrt2);
+        }
+      }
+    }
+
+    if (dev_XH) cudaFree(dev_XH);
+    cudaFree(dev_XL);
+    if (host_XH) free(host_XH);
+    if (host_BH) free(host_BH);
+    free(host_xtmp);
+    free(host_XL);
+    const double backsub_s = v2_now() - t_bs0;
+    const double lu_s = v2_now() - t_lu0;
+
+    for (size_t i = 0; i < count; ++i)
+      if (!isfinite(x[i].x) || !isfinite(x[i].y))
+        v2_fail("nonfinite_solution", N);
+
+    fprintf(stderr,
+            "MSSPEC_V2_LBLOCK n=%d nL=%d nH=%d alpha=%.4f tau=%.4g eq=1 "
+            "schur_s=%.6f luL_s=%.6f backsub_s=%.6f\n",
+            N, n_L, n_H, (double)n_H / (double)N, v2_sym_lb.tau,
+            schur_s, luL_s, backsub_s);
+    fprintf(stderr,
+            "MSSPEC_V2_GPU method=%s n=%d nrhs=%d init_wait_s=%.6f "
+            "build_s=%.6f lu_s=%.6f refine_iters=0 refine_s=0.000000 "
+            "gpu_build=1 early_start=%d copy_s=0.000000\n",
+            v2_method_name, N, R, v2_init_wait, v2_build_s, lu_s,
+            v2_thread_started ? 1 : 0);
+    fflush(stderr);
+    return;
+  }
 
   if (v2_lblock_active) {
     const double t_lu0 = v2_now();
