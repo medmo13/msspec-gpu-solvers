@@ -2048,7 +2048,7 @@ diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/phddif
 diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f
 --- /dev/null
 +++ b/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu_inv_mat.f
-@@ -0,0 +1,425 @@
+@@ -0,0 +1,481 @@
 +C
 +C=======================================================================
 +C
@@ -2098,10 +2098,15 @@ diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu
 +      INTEGER, ALLOCATABLE :: KAT_LIST(:),KLM_LIST(:)
 +      COMPLEX*16, ALLOCATABLE :: ROWT(:),YPAIR(:,:,:),HPAIR(:,:)
 +      COMPLEX*16, ALLOCATABLE :: B(:,:),X(:,:)
-+      REAL*8, ALLOCATABLE :: GNTC(:,:,:),ATTP(:)
++      REAL*8, ALLOCATABLE :: ATTP(:)
 +      INTEGER KPAIR_N,KP,LM_JK,IGPUP
 +      COMPLEX*16 VK_C16
 +      INTEGER, ALLOCATABLE :: ATOM_LM(:)
++      INTEGER, ALLOCATABLE :: PAIRL(:),PAIRJ(:)
++      INTEGER NP_PAIR,IPAIR,INDK_N,INDJ_N,MJ0
++      REAL*8 SGN
++      INTEGER, SAVE :: CACHED_V2MAXLK = -1
++      REAL*8, ALLOCATABLE, SAVE :: CACHED_GNTC(:,:,:)
 +C
 +      ONEC=(1.D0,0.D0)
 +      IC=(0.D0,1.D0)
@@ -2127,23 +2132,78 @@ diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu
 +      ENDDO
 +      V2GL=2*V2MAXLK
 +      V2MAXL=(V2MAXLK+1)*(V2MAXLK+1)
-+      ALLOCATE(GNTC(0:V2GL,V2MAXL,V2MAXL))
-+!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1)
-+!$OMP& PRIVATE(LK,MK,INDK,LJ,MJ,INDJ,GNT)
-+      DO LK=0,V2MAXLK
-+        DO MK=-LK,LK
-+          INDK=LK*LK+LK+MK+1
-+          DO LJ=0,V2MAXLK
-+            DO MJ=-LJ,LJ
-+              INDJ=LJ*LJ+LJ+MJ+1
-+              GNT=0.D0
-+              CALL GAUNT2(LK,MK,LJ,MJ,GNT)
-+              GNTC(0:V2GL,INDJ,INDK)=GNT(0:V2GL)
-+            ENDDO
++      IF(V2MAXLK.NE.CACHED_V2MAXLK) THEN
++        IF(ALLOCATED(CACHED_GNTC)) DEALLOCATE(CACHED_GNTC)
++        ALLOCATE(CACHED_GNTC(0:V2GL,V2MAXL,V2MAXL))
++        NP_PAIR=(V2MAXLK+1)*(V2MAXLK+2)/2
++        ALLOCATE(PAIRL(NP_PAIR),PAIRJ(NP_PAIR))
++        IPAIR=0
++        DO LK=0,V2MAXLK
++          DO LJ=0,LK
++            IPAIR=IPAIR+1
++            PAIRL(IPAIR)=LK
++            PAIRJ(IPAIR)=LJ
 +          ENDDO
 +        ENDDO
-+      ENDDO
++!$OMP PARALLEL DO SCHEDULE(DYNAMIC,1)
++!$OMP& PRIVATE(IPAIR,LK,LJ,MK,MJ,MJ0,INDK,INDJ,INDK_N,INDJ_N,GNT,SGN)
++        DO IPAIR=1,NP_PAIR
++          LK=PAIRL(IPAIR)
++          LJ=PAIRJ(IPAIR)
++          IF(LK.GT.LJ) THEN
++            DO MK=0,LK
++              INDK=LK*LK+LK+MK+1
++              INDK_N=LK*LK+LK-MK+1
++              MJ0=-LJ
++              IF(MK.EQ.0) MJ0=0
++              DO MJ=MJ0,LJ
++                INDJ=LJ*LJ+LJ+MJ+1
++                INDJ_N=LJ*LJ+LJ-MJ+1
++                GNT=0.D0
++                CALL GAUNT2(LK,MK,LJ,MJ,GNT)
++                IF(MOD(ABS(MK-MJ),2).EQ.0) THEN
++                  SGN=1.D0
++                ELSE
++                  SGN=-1.D0
++                ENDIF
++                CACHED_GNTC(0:V2GL,INDJ,INDK)=GNT(0:V2GL)
++                CACHED_GNTC(0:V2GL,INDK,INDJ)=SGN*GNT(0:V2GL)
++                IF((MK.NE.0).OR.(MJ.NE.0)) THEN
++                  CACHED_GNTC(0:V2GL,INDJ_N,INDK_N)=GNT(0:V2GL)
++                  CACHED_GNTC(0:V2GL,INDK_N,INDJ_N)=SGN*GNT(0:V2GL)
++                ENDIF
++              ENDDO
++            ENDDO
++          ELSE
++            DO MK=0,LK
++              INDK=LK*LK+LK+MK+1
++              INDK_N=LK*LK+LK-MK+1
++              DO MJ=-MK,MK
++                INDJ=LK*LK+LK+MJ+1
++                INDJ_N=LK*LK+LK-MJ+1
++                GNT=0.D0
++                CALL GAUNT2(LK,MK,LK,MJ,GNT)
++                CACHED_GNTC(0:V2GL,INDJ,INDK)=GNT(0:V2GL)
++                IF((MK.NE.0).OR.(MJ.NE.0)) THEN
++                  CACHED_GNTC(0:V2GL,INDJ_N,INDK_N)=GNT(0:V2GL)
++                ENDIF
++                IF(ABS(MJ).LT.MK) THEN
++                  IF(MOD(ABS(MK-MJ),2).EQ.0) THEN
++                    SGN=1.D0
++                  ELSE
++                    SGN=-1.D0
++                  ENDIF
++                  CACHED_GNTC(0:V2GL,INDK,INDJ)=SGN*GNT(0:V2GL)
++                  CACHED_GNTC(0:V2GL,INDK_N,INDJ_N)=SGN*GNT(0:V2GL)
++                ENDIF
++              ENDDO
++            ENDDO
++          ENDIF
++        ENDDO
 +!$OMP END PARALLEL DO
++        DEALLOCATE(PAIRL,PAIRJ)
++        CACHED_V2MAXLK=V2MAXLK
++      ENDIF
 +C
 +      ALLOCATE(KAT_LIST(NATOMS),KLM_LIST(NATOMS))
 +      KPAIR_N=0
@@ -2209,8 +2269,8 @@ diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu
 +        ATOM_LM(KAT_LIST(KP))=KLM_LIST(KP)
 +      ENDDO
 +      VK_C16=DCMPLX(VK(JE))
-+      CALL MSSPEC_V2_GPU_BEGIN(METH,N,NATOMS,NL_M,V2GL,V2MAXL,GNTC,
-+     1     IROWA,IROWL,IROWM,IROWG,ROWT)
++      CALL MSSPEC_V2_GPU_BEGIN(METH,N,NATOMS,NL_M,V2GL,V2MAXL,
++     1     CACHED_GNTC,IROWA,IROWL,IROWM,IROWG,ROWT)
 +C
 +C  Column atoms: pair functions (K relative to the column atom J) and
 +C    the column block of J, in the same order as the CPU branch
@@ -2236,16 +2296,17 @@ diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu
 +     1       IGPUP)
 +      ENDIF
 +      IF(IGPUB.EQ.1) THEN
-+      IF(IGPUP.EQ.0) THEN
++      IF(IGPUP.EQ.1) THEN
++        CALL MSSPEC_V2_GPU_ASSEMBLE_ALL_COORDS(KPAIR_N,NATOMS,NL_M,
++     1       V2GL,V2MAXL,KAT_LIST,KLM_LIST)
++      ELSE
 +        ALLOCATE(YPAIR(0:NL2,-NL2:NL2,NATOMS),HPAIR(0:NL2,NATOMS))
 +        ALLOCATE(ATTP(NATOMS))
-+      ENDIF
 +      JOFF=0
 +      DO JTYP=1,N_PROT
 +        LMJ=LMAX(JTYP,JE)
 +        DO JNUM=1,NATYP(JTYP)
 +          JATL=NCORR(JNUM,JTYP)
-+          IF(IGPUP.EQ.0) THEN
 +            XJ=SYM_AT(1,JATL)
 +            YJ=SYM_AT(2,JATL)
 +            ZJ=SYM_AT(3,JATL)
@@ -2279,7 +2340,6 @@ diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu
 +              ENDIF
 +            ENDDO
 +!$OMP END PARALLEL DO
-+          ENDIF
 +C
 +C  Column descriptors of atom JATL: LJ, MJ, local index ILJ+MJ
 +C
@@ -2294,16 +2354,12 @@ diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu
 +            ENDDO
 +          ENDDO
 +          IFIRST=JOFF+1
-+          IF(IGPUP.EQ.1) THEN
-+            CALL MSSPEC_V2_GPU_COLUMN_COORDS(IFIRST,NCOLJ,JATL,LMJ,
-+     1           NATOMS,NL_M,V2GL,V2MAXL,ICOLL,ICOLM,ICOLI)
-+          ELSE
 +            CALL MSSPEC_V2_GPU_COLUMN(IFIRST,NCOLJ,JATL,NATOMS,NL_M,
 +     1           V2GL,V2MAXL,ICOLL,ICOLM,ICOLI,YPAIR,HPAIR,ATTP)
-+          ENDIF
 +          JOFF=JOFF+NCOLJ
 +        ENDDO
 +      ENDDO
++      ENDIF
 +      ELSE
 +C
 +C  CPU build (MSSPEC_V2_GPU_BUILD=0): MS in FP64 by the stock loop
@@ -2357,7 +2413,7 @@ diff -ruN a/msspec_python3/src/msspec/spec/fortran/phd_mi_noso_nosp_nosym/v2_gpu
 +C
 +      CALL V2PT_STOP(5)
 +      DEALLOCATE(KAT_LIST,KLM_LIST,ATOM_LM)
-+      DEALLOCATE(IROWA,IROWL,IROWM,IROWG,ROWT,B,X,GNTC)
++      DEALLOCATE(IROWA,IROWL,IROWM,IROWG,ROWT,B,X)
 +      IF(ALLOCATED(ATTP)) DEALLOCATE(ATTP)
 +      IF(ALLOCATED(YPAIR)) DEALLOCATE(YPAIR)
 +      IF(ALLOCATED(HPAIR)) DEALLOCATE(HPAIR)

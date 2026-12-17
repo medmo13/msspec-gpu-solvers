@@ -1051,12 +1051,23 @@ inline bool init(
   std::vector<int> blk_ld_tmp;
   int chosen_nb = 512;
   const char *env_nb = std::getenv("MSSPEC_V2_SYM_NB");
-  if (env_nb && std::strcmp(env_nb, "256") == 0) {
-    chosen_nb = 256;
-  } else {
-    const size_t s512 = calc_sym_elems(512, blk_off_tmp, blk_ld_tmp) * sizeof(__half2);
-    const size_t ws512 = static_cast<size_t>(std::max(0, n_L - 512)) * 512ULL * 36ULL;
-    if (s512 + ws512 + (96ULL << 20) > free_b) chosen_nb = 256;
+  int req_nb = 512;
+  if (env_nb) {
+    if (std::strcmp(env_nb, "256") == 0) req_nb = 256;
+    else if (std::strcmp(env_nb, "512") == 0) req_nb = 512;
+    else if (std::strcmp(env_nb, "768") == 0) req_nb = 768;
+    else if (std::strcmp(env_nb, "1024") == 0) req_nb = 1024;
+  }
+  const int nb_cands[3] = {req_nb, (req_nb > 512) ? 512 : 256, 256};
+  chosen_nb = 256;
+  for (int ci = 0; ci < 3; ++ci) {
+    const int cand = nb_cands[ci];
+    const size_t s_nb = calc_sym_elems(cand, blk_off_tmp, blk_ld_tmp) * sizeof(__half2);
+    const size_t ws_nb = static_cast<size_t>(std::max(0, n_L - cand)) * static_cast<size_t>(cand) * 36ULL;
+    if (s_nb + ws_nb + (96ULL << 20) <= free_b || cand == 256) {
+      chosen_nb = cand;
+      break;
+    }
   }
 
   const int nb = chosen_nb;
@@ -1189,6 +1200,13 @@ inline bool init(
   }
   out_activated = true;
   return true;
+}
+
+inline bool has_L_cols(const SymLBlockLU &slb, int col0, int nc) {
+  for (int c = 0; c < nc; ++c) {
+    if (slb.slot[col0 + c] >= 0) return true;
+  }
+  return false;
 }
 
 // Assemble ONLY nc_L columns of atom into lower S_LL_lower and INT8 M_HL_i8 (skips all nc_H columns!).
@@ -1388,12 +1406,14 @@ inline bool compute_sym_schur(
   const int N_pad_max = align64(wc_max);
 
   int8_t *d_MLT_i8 = nullptr, *d_B_col = nullptr, *d_A_strip = nullptr;
+  int8_t *d_B_rns[4] = {nullptr, nullptr, nullptr, nullptr};
   int16_t *d_B_q16 = nullptr, *d_A_q16 = nullptr;
   int32_t *d_acc = nullptr;
   int32_t *d_acc_rns[4] = {nullptr, nullptr, nullptr, nullptr};
   auto cleanup = [&]() {
     if (d_acc) cudaFree(d_acc);
     for (int m = 0; m < 4; ++m) if (d_acc_rns[m]) cudaFree(d_acc_rns[m]);
+    for (int m = 0; m < 4; ++m) if (d_B_rns[m]) cudaFree(d_B_rns[m]);
     if (d_MLT_i8) cudaFree(d_MLT_i8);
     if (d_A_strip) cudaFree(d_A_strip);
     if (d_B_col) cudaFree(d_B_col);
@@ -1403,8 +1423,24 @@ inline bool compute_sym_schur(
 
   bool ok =
       cudaMalloc(reinterpret_cast<void **>(&d_MLT_i8), static_cast<size_t>(K_pad) * static_cast<size_t>(M_strip_max)) == cudaSuccess;
+  bool hoist_rns_b = false;
   if (ok && ozaki_rns) {
-    ok = cudaMalloc(reinterpret_cast<void **>(&d_B_col), static_cast<size_t>(K_pad) * static_cast<size_t>(N_pad_max)) == cudaSuccess;
+    ok = cudaMalloc(reinterpret_cast<void **>(&d_B_rns[0]), static_cast<size_t>(K_pad) * static_cast<size_t>(N_pad_max)) == cudaSuccess;
+    if (ok) {
+      hoist_rns_b = true;
+      for (int m = 1; m < n_mods; ++m) {
+        if (cudaMalloc(reinterpret_cast<void **>(&d_B_rns[m]),
+                       static_cast<size_t>(K_pad) * static_cast<size_t>(N_pad_max)) != cudaSuccess) {
+          cudaGetLastError();
+          for (int pm = 1; pm < m; ++pm) {
+            cudaFree(d_B_rns[pm]);
+            d_B_rns[pm] = nullptr;
+          }
+          hoist_rns_b = false;
+          break;
+        }
+      }
+    }
     for (int m = 0; m < n_mods && ok; ++m) {
       ok = cudaMalloc(reinterpret_cast<void **>(&d_acc_rns[m]),
                       static_cast<size_t>(M_strip_max) * static_cast<size_t>(N_pad_max) * sizeof(int32_t)) == cudaSuccess;
@@ -1460,6 +1496,18 @@ inline bool compute_sym_schur(
         B_cstart = 0;
       }
 
+      const dim3 bgrid((n_pairs + 255) / 256, N_pad);
+      if (hoist_rns_b) {
+        for (int m_idx = 0; m_idx < n_mods; ++m_idx) {
+          k_extract_rns_cols_q16<<<bgrid, 256, 0, stream>>>(
+              n_H, B_cstart, wc, N_pad, K_pad, mods[m_idx], B_q16_ptr, d_B_rns[m_idx]);
+        }
+        if (cudaGetLastError() != cudaSuccess) {
+          cleanup();
+          return false;
+        }
+      }
+
       for (int i0 = c0; i0 < n_L; i0 += strip_cap) {
         const int m_rows = std::min(strip_cap, n_L - i0);
         if (m_rows <= 0) break;
@@ -1479,14 +1527,16 @@ inline bool compute_sym_schur(
         }
 
         const int n_col_blocks = m_rows + std::max(0, M_strip - 2 * m_rows);
-        const dim3 bgrid((n_pairs + 255) / 256, N_pad);
         const dim3 pgrid((n_pairs + 255) / 256, n_col_blocks);
         const bool is_full = (N_pad == wc_max);
 
         for (int m_idx = 0; m_idx < n_mods; ++m_idx) {
           const int mod_val = mods[m_idx];
-          k_extract_rns_cols_q16<<<bgrid, 256, 0, stream>>>(
-              n_H, B_cstart, wc, N_pad, K_pad, mod_val, B_q16_ptr, d_B_col);
+          int8_t *d_B_cur = hoist_rns_b ? d_B_rns[m_idx] : d_B_rns[0];
+          if (!hoist_rns_b) {
+            k_extract_rns_cols_q16<<<bgrid, 256, 0, stream>>>(
+                n_H, B_cstart, wc, N_pad, K_pad, mod_val, B_q16_ptr, d_B_cur);
+          }
           k_pack_MLT_rns_strip_q16<<<pgrid, 256, 0, stream>>>(
               n_H, A_istart, m_rows, K_pad, M_strip, mod_val, A_q16_ptr, d_MLT_i8);
           if (cudaGetLastError() != cudaSuccess) {
@@ -1495,10 +1545,10 @@ inline bool compute_sym_schur(
           }
           const bool gemm_ok = is_full
               ? lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
-                                            d_MLT_i8, d_B_col, d_acc_rns[m_idx],
+                                            d_MLT_i8, d_B_cur, d_acc_rns[m_idx],
                                             has_cached_full, cm_full, cn_full, algo_full)
               : lblock_lu::run_int8_tn_gemm(slb.lt, slb.blas, stream, M_strip, N_pad, K_pad,
-                                            d_MLT_i8, d_B_col, d_acc_rns[m_idx],
+                                            d_MLT_i8, d_B_cur, d_acc_rns[m_idx],
                                             has_cached_tail, cm_tail, cn_tail, algo_tail);
           if (!gemm_ok) {
             cleanup();
@@ -1681,7 +1731,7 @@ inline bool select_lt_algo_16f(
 }
 
 inline bool trailing_gemm_lt_mode(
-    half_lu::HalfLU &hl, cublasLtMatmulDesc_t /*desc_16f*/, bool use_16f,
+    half_lu::HalfLU &hl, cublasLtMatmulDesc_t desc_16f, bool use_16f,
     int M, int N, int K, const void *dA, int lda, const void *dB, int ldb,
     void *dC, int ldc, half_lu::LtAlgoCache &cache) {
   if (!use_16f) {
@@ -1689,6 +1739,24 @@ inline bool trailing_gemm_lt_mode(
   }
   const __half hm1 = __float2half(-1.0f);
   const __half hone = __float2half(1.0f);
+  if (desc_16f != nullptr) {
+    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
+    const bool lay_ok =
+        cublasLtMatrixLayoutCreate(&layA, CUDA_R_16F, M, K, lda) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&layB, CUDA_R_16F, K, N, ldb) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&layC, CUDA_R_16F, M, N, ldc) == CUBLAS_STATUS_SUCCESS;
+    bool lt_ok = false;
+    bool tried_lt = false;
+    if (lay_ok && select_lt_algo_16f(hl.lt, desc_16f, hl.lt_pref, layA, layB, layC, M, N, K, ldc, cache)) {
+      tried_lt = true;
+      lt_ok = cublasLtMatmul(hl.lt, desc_16f, &hm1, dA, layA, dB, layB, &hone,
+                             dC, layC, dC, layC, &cache.algo, nullptr, 0, hl.stream) == CUBLAS_STATUS_SUCCESS;
+    }
+    if (layA) cublasLtMatrixLayoutDestroy(layA);
+    if (layB) cublasLtMatrixLayoutDestroy(layB);
+    if (layC) cublasLtMatrixLayoutDestroy(layC);
+    if (tried_lt) return lt_ok;
+  }
   cublasSetMathMode(hl.blas, CUBLAS_DEFAULT_MATH);
   return cublasGemmEx(hl.blas, CUBLAS_OP_N, CUBLAS_OP_N, M, N, K,
                       &hm1, dA, CUDA_R_16F, lda,

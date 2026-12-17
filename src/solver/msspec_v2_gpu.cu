@@ -548,16 +548,20 @@ __device__ __forceinline__ cuComplex v2_assemble_elem(
 
 /* On-device pair propagator M-GPU-PAIR-PROP (exact match to Fortran SPH_HAR2 + BESPHE2(IBES=3) + ATTP).
  * Eliminates O(N^2) CPU Fortran pair computation and YPAIR/HPAIR PCIe transfers. */
-__global__ void v2_eval_pair_yh_att_kernel(
-    int jatl, int lmj, int natoms, int nl,
-    double vk_re, double vk_im,
+struct V2PairBatch {
+  int count;
+  int jatl[8];
+  int lmj[8];
+};
+
+__device__ __forceinline__ void v2_eval_pair_yh_att_fp32_one(
+    int k, int jatl, int lmj, int natoms, int nl,
+    float vk_re, float vk_im,
     const float *__restrict__ atom_xyz,
     const int *__restrict__ atom_lm,
     cuComplex *__restrict__ ypair,
     cuComplex *__restrict__ hpair,
     cuComplex *__restrict__ attpair) {
-  const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-  if (k >= natoms) return;
   const int katl = k + 1;
   const int l_stride = 2 * nl + 1;
   const int m_stride = 4 * nl + 1;
@@ -569,96 +573,98 @@ __global__ void v2_eval_pair_yh_att_kernel(
     return;
   }
   const int j0 = jatl - 1;
-  const double xkj = (double)(atom_xyz[3 * k + 0] - atom_xyz[3 * j0 + 0]);
-  const double ykj = (double)(atom_xyz[3 * k + 1] - atom_xyz[3 * j0 + 1]);
-  const double zkj = (double)(atom_xyz[3 * k + 2] - atom_xyz[3 * j0 + 2]);
-  const double rkj = sqrt(xkj * xkj + ykj * ykj + zkj * zkj);
-  if (rkj < 1.0e-12) {
+  const float xkj = atom_xyz[3 * k + 0] - atom_xyz[3 * j0 + 0];
+  const float ykj = atom_xyz[3 * k + 1] - atom_xyz[3 * j0 + 1];
+  const float zkj = atom_xyz[3 * k + 2] - atom_xyz[3 * j0 + 2];
+  const float rkj = sqrtf(xkj * xkj + ykj * ykj + zkj * zkj);
+  if (rkj < 1.0e-12f) {
     attpair[k] = make_cuComplex(0.0f, 0.0f);
     return;
   }
 
   int lm_jk = lmj + lmk;
   if (lm_jk > 2 * nl) lm_jk = 2 * nl;
-  attpair[k] = make_cuComplex((float)exp(-vk_im * rkj), 0.0f);
+  attpair[k] = make_cuComplex(expf(-vk_im * rkj), 0.0f);
 
-  const double sq4pi_inv = 0.28209479177387814;
-  const double sqr3_inv = 0.4886025119029199;
-  const double inv_r = 1.0 / rkj;
-  const double x = zkj * inv_r;
-  const double cf_re = xkj * inv_r;
-  const double cf_im = ykj * inv_r;
+  // 1. Complex spherical harmonics SPH_HAR2(NL2, x, cf, YLM, lm_jk) in FP32 registers
+  const float sq4pi_inv = 0.28209479177387814f;
+  const float sqr3_inv = 0.4886025119029199f;
+  const float inv_r = 1.0f / rkj;
+  const float x = zkj * inv_r;
+  const float cf_re = xkj * inv_r;
+  const float cf_im = ykj * inv_r;
 
   {
     const size_t y_m0 = y_off + (size_t)(2 * nl) * (size_t)l_stride;
-    double y0 = sq4pi_inv;
-    ypair[y_m0 + 0] = make_cuComplex((float)y0, 0.0f);
+    float y0 = sq4pi_inv;
+    ypair[y_m0 + 0] = make_cuComplex(y0, 0.0f);
     if (lm_jk >= 1) {
-      double y1 = x * sqr3_inv;
-      ypair[y_m0 + 1] = make_cuComplex((float)y1, 0.0f);
-      double y_prev2 = y0;
-      double y_prev = y1;
+      float y1 = x * sqr3_inv;
+      ypair[y_m0 + 1] = make_cuComplex(y1, 0.0f);
+      float y_prev2 = y0;
+      float y_prev = y1;
       for (int l = 2; l <= lm_jk; ++l) {
-        const double dl = (double)l;
-        const double inv_l = 1.0 / dl;
-        const double c1 = sqrt(4.0 - inv_l * inv_l);
-        const double c2 = (1.0 - inv_l) * sqrt(1.0 + 2.0 / (dl - 1.5));
-        const double yc = x * c1 * y_prev - c2 * y_prev2;
-        ypair[y_m0 + (size_t)l] = make_cuComplex((float)yc, 0.0f);
+        const float dl = (float)l;
+        const float inv_l = 1.0f / dl;
+        const float c1 = sqrtf(4.0f - inv_l * inv_l);
+        const float c2 = (1.0f - inv_l) * sqrtf(1.0f + 2.0f / (dl - 1.5f));
+        const float yc = x * c1 * y_prev - c2 * y_prev2;
+        ypair[y_m0 + (size_t)l] = make_cuComplex(yc, 0.0f);
         y_prev2 = y_prev;
         y_prev = yc;
       }
     }
   }
 
-  double c1_sgn = 1.0;
-  double coef_re = 1.0, coef_im = 0.0;
-  const double c_re = -0.5 * cf_re;
-  const double c_im = -0.5 * cf_im;
-  double dfsq = 1.0;
+  float c1_sgn = 1.0f;
+  float coef_re = 1.0f, coef_im = 0.0f;
+  const float c_re = -0.5f * cf_re;
+  const float c_im = -0.5f * cf_im;
+  float dfsq = 1.0f;
   for (int m = 1; m <= lm_jk; ++m) {
     c1_sgn = -c1_sgn;
-    const double n_re = coef_re * c_re - coef_im * c_im;
-    const double n_im = coef_re * c_im + coef_im * c_re;
+    const float n_re = coef_re * c_re - coef_im * c_im;
+    const float n_im = coef_re * c_im + coef_im * c_re;
     coef_re = n_re;
     coef_im = n_im;
-    const double dm = (double)m;
-    dfsq = dfsq * sqrt((2.0 * dm) * (2.0 * dm + 1.0)) / dm;
-    const double pref = sq4pi_inv * dfsq;
-    const double ymm_re = pref * coef_re;
-    const double ymm_im = pref * coef_im;
+    const float dm = (float)m;
+    dfsq = dfsq * sqrtf((2.0f * dm) * (2.0f * dm + 1.0f)) / dm;
+    const float pref = sq4pi_inv * dfsq;
+    const float ymm_re = pref * coef_re;
+    const float ymm_im = pref * coef_im;
     const size_t y_mp = y_off + (size_t)(m + 2 * nl) * (size_t)l_stride;
     const size_t y_mn = y_off + (size_t)(-m + 2 * nl) * (size_t)l_stride;
-    ypair[y_mp + (size_t)m] = make_cuComplex((float)ymm_re, (float)ymm_im);
-    ypair[y_mn + (size_t)m] = make_cuComplex((float)(c1_sgn * ymm_re), (float)(-c1_sgn * ymm_im));
+    ypair[y_mp + (size_t)m] = make_cuComplex(ymm_re, ymm_im);
+    ypair[y_mn + (size_t)m] = make_cuComplex(c1_sgn * ymm_re, -c1_sgn * ymm_im);
     if (m + 1 <= lm_jk) {
-      const double f3 = sqrt((double)(2 * m + 3));
-      const double ymmp_re = x * f3 * ymm_re;
-      const double ymmp_im = x * f3 * ymm_im;
-      ypair[y_mp + (size_t)(m + 1)] = make_cuComplex((float)ymmp_re, (float)ymmp_im);
-      ypair[y_mn + (size_t)(m + 1)] = make_cuComplex((float)(c1_sgn * ymmp_re), (float)(-c1_sgn * ymmp_im));
-      double yp2_re = ymm_re, yp2_im = ymm_im;
-      double yp1_re = ymmp_re, yp1_im = ymmp_im;
-      const double dm2 = dm * dm;
+      const float f3 = sqrtf((float)(2 * m + 3));
+      const float ymmp_re = x * f3 * ymm_re;
+      const float ymmp_im = x * f3 * ymm_im;
+      ypair[y_mp + (size_t)(m + 1)] = make_cuComplex(ymmp_re, ymmp_im);
+      ypair[y_mn + (size_t)(m + 1)] = make_cuComplex(c1_sgn * ymmp_re, -c1_sgn * ymmp_im);
+      float yp2_re = ymm_re, yp2_im = ymm_im;
+      float yp1_re = ymmp_re, yp1_im = ymmp_im;
+      const float dm2 = dm * dm;
       for (int l = m + 2; l <= lm_jk; ++l) {
-        const double dl = (double)l;
-        const double dl2 = dl * dl;
-        const double denom = dl2 - dm2;
-        const double ca = sqrt((4.0 * dl2 - 1.0) / denom);
-        const double cb = sqrt(((2.0 * dl + 1.0) * ((dl - 1.0) * (dl - 1.0) - dm2)) /
-                               ((2.0 * dl - 3.0) * denom));
-        const double yc_re = ca * x * yp1_re - cb * yp2_re;
-        const double yc_im = ca * x * yp1_im - cb * yp2_im;
-        ypair[y_mp + (size_t)l] = make_cuComplex((float)yc_re, (float)yc_im);
-        ypair[y_mn + (size_t)l] = make_cuComplex((float)(c1_sgn * yc_re), (float)(-c1_sgn * yc_im));
+        const float dl = (float)l;
+        const float dl2 = dl * dl;
+        const float denom = dl2 - dm2;
+        const float ca = sqrtf((4.0f * dl2 - 1.0f) / denom);
+        const float cb = sqrtf(((2.0f * dl + 1.0f) * ((dl - 1.0f) * (dl - 1.0f) - dm2)) /
+                               ((2.0f * dl - 3.0f) * denom));
+        const float yc_re = ca * x * yp1_re - cb * yp2_re;
+        const float yc_im = ca * x * yp1_im - cb * yp2_im;
+        ypair[y_mp + (size_t)l] = make_cuComplex(yc_re, yc_im);
+        ypair[y_mn + (size_t)l] = make_cuComplex(c1_sgn * yc_re, -c1_sgn * yc_im);
         yp2_re = yp1_re; yp2_im = yp1_im;
         yp1_re = yc_re;  yp1_im = yc_im;
       }
     }
   }
 
-  const double krkj = vk_re * rkj;
-  if (fabs(krkj) < 1.0e-6) {
+  // 2. Spherical Hankel function h_l^(1)(krkj) = j_l + i * n_l via ldexpf(+-96) Miller + FP64 Neumann upward
+  const float krkj = vk_re * rkj;
+  if (fabsf(krkj) < 1.0e-6f) {
     hpair[h_off + 0] = make_cuComplex(1.0f, 0.0f);
     for (int l = 1; l <= lm_jk; ++l) hpair[h_off + (size_t)l] = make_cuComplex(0.0f, 0.0f);
     return;
@@ -666,12 +672,12 @@ __global__ void v2_eval_pair_yh_att_kernel(
   const int nx = (int)krkj;
   int nrec = 5 * (lm_jk > nx ? lm_jk : nx);
   if (nrec < lm_jk + 2) nrec = lm_jk + 2;
-  double j_mant[128];
+  float j_mant[128];
   int j_scal[128];
-  const double inv_x = 1.0 / krkj;
-  double fn_next = 0.0;
+  const float inv_x = 1.0f / krkj;
+  float fn_next = 0.0f;
   int sk_next = 0;
-  double fn_cur = 1.0;
+  float fn_cur = 1.0f;
   int sk_cur = 0;
   if (lm_jk == nrec - 1 && lm_jk < 128) {
     j_mant[lm_jk] = fn_cur;
@@ -679,17 +685,15 @@ __global__ void v2_eval_pair_yh_att_kernel(
   }
   for (int l = nrec - 1; l >= 1; --l) {
     const int sdiff = sk_cur - sk_next;
-    const double ren = (sdiff == 0) ? 1.0
-                     : ((sdiff == -1) ? 8.533047625744066e-17
-                     : ((sdiff == 1) ? 1.1719142372802612e16 : exp(37.0 * (double)sdiff)));
-    double fn_prev = (double)(2 * l + 1) * inv_x * fn_cur - ren * fn_next;
+    const float ren = (sdiff == 0) ? 1.0f : ((sdiff < -1) ? 0.0f : ldexpf(1.0f, 96 * sdiff));
+    float fn_prev = (float)(2 * l + 1) * inv_x * fn_cur - ren * fn_next;
     int sk_prev = sk_cur;
-    const double af = fabs(fn_prev);
-    if (af > 1.0e37) {
-      fn_prev *= 8.533047625744066e-17;
+    const float af = fabsf(fn_prev);
+    if (af > 1.0e26f) {
+      fn_prev = ldexpf(fn_prev, -96);
       sk_prev -= 1;
-    } else if (af < 1.0e-37) {
-      fn_prev *= 1.1719142372802612e16;
+    } else if (af > 0.0f && af < 1.0e-26f) {
+      fn_prev = ldexpf(fn_prev, 96);
       sk_prev += 1;
     }
     if (l - 1 <= lm_jk && l - 1 < 128) {
@@ -699,26 +703,80 @@ __global__ void v2_eval_pair_yh_att_kernel(
     fn_next = fn_cur; sk_next = sk_cur;
     fn_cur = fn_prev; sk_cur = sk_prev;
   }
-  double sinx = 0.0, cosx = 0.0;
-  sincos(krkj, &sinx, &cosx);
-  const double j0_bess = sinx * inv_x;
-  const double cnorm = j0_bess / j_mant[0];
-  double g_prev = -cosx * inv_x;
-  double g_cur = (g_prev - sinx) * inv_x;
-  hpair[h_off + 0] = make_cuComplex((float)j0_bess, (float)g_prev);
+  float sinx = 0.0f, cosx = 0.0f;
+  sincosf(krkj, &sinx, &cosx);
+  const float j0_bess = sinx * inv_x;
+  const float j1_bess = (j0_bess - cosx) * inv_x;
+  const int ref = (lm_jk >= 1 && fabsf(j1_bess) > fabsf(j0_bess)) ? 1 : 0;
+  const float ref_bess = (ref == 0) ? j0_bess : j1_bess;
+  int cnorm_exp = 0;
+  float cnorm_mant = 0.0f;
+  if (ref_bess != 0.0f && j_mant[ref] != 0.0f) {
+    int er = 0, em = 0;
+    const float mr = frexpf(ref_bess, &er);
+    const float mm = frexpf(j_mant[ref], &em);
+    cnorm_mant = mr / mm;
+    cnorm_exp = er - em;
+  }
+  auto norm_jl = [&](int l) -> float {
+    if (cnorm_mant == 0.0f || j_mant[l] == 0.0f) return 0.0f;
+    int ml_exp = 0;
+    const float ml_mant = frexpf(j_mant[l], &ml_exp);
+    const int tot_exp = cnorm_exp + ml_exp + 96 * (j_scal[ref] - j_scal[l]);
+    return (tot_exp < -149) ? 0.0f : ldexpf(cnorm_mant * ml_mant, tot_exp);
+  };
+
+  const double dkrkj = (double)vk_re * (double)rkj;
+  const double dinv_x = 1.0 / dkrkj;
+  double dsin = 0.0, dcos = 0.0;
+  sincos(dkrkj, &dsin, &dcos);
+  double dg_prev = -dcos * dinv_x;
+  double dg_cur = (dg_prev - dsin) * dinv_x;
+  hpair[h_off + 0] = make_cuComplex(j0_bess, (float)dg_prev);
   if (lm_jk >= 1) {
-    const int ds1 = j_scal[0] - j_scal[1];
-    const double j1 = cnorm * j_mant[1] * (ds1 == 0 ? 1.0 : exp(37.0 * (double)ds1));
-    hpair[h_off + 1] = make_cuComplex((float)j1, (float)g_cur);
+    hpair[h_off + 1] = make_cuComplex(norm_jl(1), (float)dg_cur);
   }
   for (int l = 1; l < lm_jk; ++l) {
-    const double g_next = (double)(2 * l + 1) * inv_x * g_cur - g_prev;
-    const int ds = j_scal[0] - j_scal[l + 1];
-    const double jl1 = cnorm * j_mant[l + 1] * (ds == 0 ? 1.0 : exp(37.0 * (double)ds));
-    hpair[h_off + (size_t)(l + 1)] = make_cuComplex((float)jl1, (float)g_next);
-    g_prev = g_cur;
-    g_cur = g_next;
+    const double dg_next = (double)(2 * l + 1) * dinv_x * dg_cur - dg_prev;
+    hpair[h_off + (size_t)(l + 1)] = make_cuComplex(norm_jl(l + 1), (float)dg_next);
+    dg_prev = dg_cur;
+    dg_cur = dg_next;
   }
+}
+
+__global__ void v2_eval_pair_yh_att_kernel(
+    int jatl, int lmj, int natoms, int nl,
+    float vk_re, float vk_im,
+    const float *__restrict__ atom_xyz,
+    const int *__restrict__ atom_lm,
+    cuComplex *__restrict__ ypair,
+    cuComplex *__restrict__ hpair,
+    cuComplex *__restrict__ attpair) {
+  const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (k >= natoms) return;
+  v2_eval_pair_yh_att_fp32_one(
+      k, jatl, lmj, natoms, nl, vk_re, vk_im, atom_xyz, atom_lm, ypair, hpair, attpair);
+}
+
+__global__ void v2_eval_pair_yh_att_fp32_batch_kernel(
+    V2PairBatch batch, int natoms, int nl,
+    float vk_re, float vk_im,
+    const float *__restrict__ atom_xyz,
+    const int *__restrict__ atom_lm,
+    cuComplex *__restrict__ ypair_batch,
+    size_t y_stride_batch,
+    cuComplex *__restrict__ hpair_batch,
+    size_t h_stride_batch,
+    cuComplex *__restrict__ attpair_batch,
+    size_t a_stride_batch) {
+  const int k = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  const int bi = (int)blockIdx.y;
+  if (k >= natoms || bi >= batch.count) return;
+  v2_eval_pair_yh_att_fp32_one(
+      k, batch.jatl[bi], batch.lmj[bi], natoms, nl, vk_re, vk_im, atom_xyz, atom_lm,
+      ypair_batch + (size_t)bi * y_stride_batch,
+      hpair_batch + (size_t)bi * h_stride_batch,
+      attpair_batch + (size_t)bi * a_stride_batch);
 }
 
 /* Assemble columns col0 .. col0+ncols-1 of the matrix into out (leading
@@ -1174,7 +1232,7 @@ extern "C" void msspec_v2_gpu_column_coords_(
     V2_CHECK(cudaMemcpyAsync(slot->d_buf + v2_off_cl, slot->h_buf + v2_off_cl, idx_bytes,
                              cudaMemcpyHostToDevice, v2_stream), "async_col_idx_h2d");
     v2_eval_pair_yh_att_kernel<<<pblocks, 32, 0, v2_stream>>>(
-        *absorber, *lmj, v2_natoms, v2_nl, v2_vk_re, v2_vk_im,
+        *absorber, *lmj, v2_natoms, v2_nl, (float)v2_vk_re, (float)v2_vk_im,
         v2_atom_xyz, v2_atom_lm, dy, dh, da);
     V2_CHECK(cudaGetLastError(), "eval_pair_yh_att");
     const int *dcl = (const int *)(slot->d_buf + v2_off_cl);
@@ -1216,7 +1274,7 @@ extern "C" void msspec_v2_gpu_column_coords_(
     V2_CHECK(cudaMalloc((void **)&v2_attpair, v2_na * sizeof(cuComplex)), "cudaMalloc_c_ap");
   }
   v2_eval_pair_yh_att_kernel<<<pblocks, 32, 0, v2_stream>>>(
-      *absorber, *lmj, v2_natoms, v2_nl, v2_vk_re, v2_vk_im,
+      *absorber, *lmj, v2_natoms, v2_nl, (float)v2_vk_re, (float)v2_vk_im,
       v2_atom_xyz, v2_atom_lm, v2_ypair, v2_hpair, v2_attpair);
   V2_CHECK(cudaGetLastError(), "eval_pair_yh_att_sync");
   int *dcl = NULL, *dcm = NULL, *dci = NULL;
@@ -1242,6 +1300,175 @@ extern "C" void msspec_v2_gpu_column_coords_(
   }
   V2_CHECK(cudaStreamSynchronize(v2_stream), "assemble_coords_sync");
   cudaFree(dcl); cudaFree(dcm); cudaFree(dci);
+  v2_build_s += v2_now() - t0;
+}
+
+extern "C" void msspec_v2_gpu_assemble_all_coords_(
+    const int *kpair_n, const int *natoms, const int *nl,
+    const int *ngaunt, const int *maxlocal,
+    const int *kat_list, const int *klm_list) {
+  const double t0 = v2_now();
+  if (!v2_ready || !v2_gpu_pairs_ready || *natoms != v2_natoms || *nl != v2_nl ||
+      *ngaunt != v2_ngaunt || *maxlocal != v2_maxlocal || *kpair_n <= 0)
+    v2_fail("all_coords_not_ready", v2_n);
+
+  struct AtomTask { int col0; int nc; int jatl; int lmj; };
+  std::vector<AtomTask> tasks;
+  tasks.reserve((size_t)*kpair_n);
+  int col0 = 0;
+  for (int i = 0; i < *kpair_n; ++i) {
+    const int jatl = kat_list[i];
+    const int lmj = klm_list[i];
+    const int nc = (lmj + 1) * (lmj + 1);
+    if (nc <= 0 || nc > v2_maxlocal || col0 + nc > v2_n || jatl < 1 || jatl > v2_natoms)
+      v2_fail("bad_all_coords_atom", v2_n);
+    if (!v2_sym_lblock_active || sym_lblock_lu::has_L_cols(v2_sym_lb, col0, nc)) {
+      tasks.push_back({col0, nc, jatl, lmj});
+    }
+    col0 += nc;
+  }
+  if (col0 != v2_n) v2_fail("bad_all_coords_total_cols", v2_n);
+  if (tasks.empty()) {
+    v2_build_s += v2_now() - t0;
+    return;
+  }
+
+  const size_t y_stride_batch = (size_t)(2 * v2_nl + 1) * (size_t)(4 * v2_nl + 1) * (size_t)v2_natoms;
+  const size_t h_stride_batch = (size_t)(2 * v2_nl + 1) * (size_t)v2_natoms;
+  const size_t a_stride_batch = (size_t)v2_natoms;
+  cuComplex *d_batch_y = NULL, *d_batch_h = NULL, *d_batch_a = NULL;
+  int batch_max = 0;
+  const int cand_batches[4] = {8, 4, 2, 1};
+  for (int bi = 0; bi < 4; ++bi) {
+    const int b = cand_batches[bi];
+    const size_t sb = (size_t)b;
+    if (cudaMalloc((void **)&d_batch_y, sb * y_stride_batch * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_batch_h, sb * h_stride_batch * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_batch_a, sb * a_stride_batch * sizeof(cuComplex)) == cudaSuccess) {
+      batch_max = b;
+      break;
+    }
+    cudaGetLastError();
+    if (d_batch_y) { cudaFree(d_batch_y); d_batch_y = NULL; }
+    if (d_batch_h) { cudaFree(d_batch_h); d_batch_h = NULL; }
+    if (d_batch_a) { cudaFree(d_batch_a); d_batch_a = NULL; }
+  }
+  if (batch_max == 0) v2_fail("cudaMalloc_batch_pairs", v2_n);
+
+  std::vector<int> col_l(v2_maxlocal), col_m(v2_maxlocal), col_ind(v2_maxlocal);
+  int *dcl = NULL, *dcm = NULL, *dci = NULL;
+  if (!v2_async_build) {
+    V2_CHECK(cudaMalloc((void **)&dcl, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_accl");
+    V2_CHECK(cudaMalloc((void **)&dcm, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_accm");
+    V2_CHECK(cudaMalloc((void **)&dci, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_acci");
+  }
+  const int host_lu = v2_is_magma_host(v2_method);
+  const int pblocks = (v2_natoms + 31) / 32;
+  const int ntasks = (int)tasks.size();
+  int cached_lmj = -1;
+
+  for (int base = 0; base < ntasks; base += batch_max) {
+    const int bcount = (ntasks - base < batch_max) ? (ntasks - base) : batch_max;
+    V2PairBatch batch{};
+    batch.count = bcount;
+    for (int bi = 0; bi < bcount; ++bi) {
+      batch.jatl[bi] = tasks[base + bi].jatl;
+      batch.lmj[bi] = tasks[base + bi].lmj;
+    }
+    const dim3 pgrid((unsigned int)pblocks, (unsigned int)bcount);
+    v2_eval_pair_yh_att_fp32_batch_kernel<<<pgrid, 32, 0, v2_stream>>>(
+        batch, v2_natoms, v2_nl, (float)v2_vk_re, (float)v2_vk_im,
+        v2_atom_xyz, v2_atom_lm,
+        d_batch_y, y_stride_batch, d_batch_h, h_stride_batch, d_batch_a, a_stride_batch);
+    V2_CHECK(cudaGetLastError(), "eval_pair_yh_att_batch");
+
+    for (int bi = 0; bi < bcount; ++bi) {
+      const AtomTask &t = tasks[base + bi];
+      if (t.lmj != cached_lmj) {
+        int pos = 0;
+        for (int lj = 0; lj <= t.lmj; ++lj) {
+          const int ilj = lj * lj + lj + 1;
+          for (int mj = -lj; mj <= lj; ++mj) {
+            col_l[pos] = lj;
+            col_m[pos] = mj;
+            col_ind[pos] = ilj + mj;
+            ++pos;
+          }
+        }
+        cached_lmj = t.lmj;
+      }
+      const cuComplex *dy = d_batch_y + (size_t)bi * y_stride_batch;
+      const cuComplex *dh = d_batch_h + (size_t)bi * h_stride_batch;
+      const cuComplex *da = d_batch_a + (size_t)bi * a_stride_batch;
+      if (v2_async_build) {
+        const int s = v2_async_ntiles & 1;
+        struct V2AsyncSlot *slot = &v2_slots[s];
+        if (slot->in_use)
+          V2_CHECK(cudaEventSynchronize(slot->done), "async_slot_sync_all_coords");
+        if (v2_sym_lblock_active) {
+          if (!sym_lblock_lu::assemble_atom_columns(
+                  v2_sym_lb, s, t.col0, t.nc, t.jatl, v2_nl, v2_ngaunt, v2_maxlocal,
+                  col_l.data(), col_m.data(), col_ind.data(), dy, dh, da, v2_gnt))
+            v2_fail_half("sym_lblock_assemble_all_coords", v2_n);
+        } else if (v2_lblock_active) {
+          if (!lblock_lu::assemble_atom_columns(
+                  v2_lb, s, t.col0, t.nc, t.jatl, v2_nl, v2_ngaunt, v2_maxlocal,
+                  col_l.data(), col_m.data(), col_ind.data(), dy, dh, da, v2_gnt))
+            v2_fail_half("lblock_assemble_all_coords", v2_n);
+        } else {
+          int *hcl = (int *)(slot->h_buf + v2_off_cl);
+          int *hcm = (int *)(slot->h_buf + v2_off_cm);
+          int *hci = (int *)(slot->h_buf + v2_off_ci);
+          memcpy(hcl, col_l.data(), (size_t)t.nc * sizeof(int));
+          memcpy(hcm, col_m.data(), (size_t)t.nc * sizeof(int));
+          memcpy(hci, col_ind.data(), (size_t)t.nc * sizeof(int));
+          const size_t idx_bytes = 3ULL * (size_t)v2_maxlocal * sizeof(int);
+          V2_CHECK(cudaMemcpyAsync(slot->d_buf + v2_off_cl, slot->h_buf + v2_off_cl, idx_bytes,
+                                   cudaMemcpyHostToDevice, v2_stream), "async_all_col_idx_h2d");
+          const int *sdcl = (const int *)(slot->d_buf + v2_off_cl);
+          const int *sdcm = (const int *)(slot->d_buf + v2_off_cm);
+          const int *sdci = (const int *)(slot->d_buf + v2_off_ci);
+          const dim3 grid((unsigned int)((v2_n + 255) / 256), (unsigned int)t.nc);
+          v2_assemble_kernel_fp16<<<grid, 256, 0, v2_stream>>>(
+              v2_n, t.col0, t.jatl, v2_nl, v2_ngaunt, v2_maxlocal,
+              v2_row_atom, v2_row_l, v2_row_m, v2_row_gntcol, v2_row_tlk,
+              sdcl, sdcm, sdci, dy, dh, da, v2_gnt, v2_hl.A);
+        }
+        V2_CHECK(cudaGetLastError(), "assemble_kernel_all_coords");
+        V2_CHECK(cudaEventRecord(slot->done, v2_stream), "async_slot_event_all_coords");
+        slot->in_use = 1;
+        v2_async_ntiles += 1;
+      } else {
+        V2_CHECK(cudaMemcpyAsync(dcl, col_l.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream), "ac_cl");
+        V2_CHECK(cudaMemcpyAsync(dcm, col_m.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream), "ac_cm");
+        V2_CHECK(cudaMemcpyAsync(dci, col_ind.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream), "ac_ci");
+        const size_t count = (size_t)v2_n * (size_t)t.nc;
+        const int blocks = (int)((count + 255) / 256);
+        cuComplex *out = host_lu ? v2_tile : v2_matrix + (size_t)t.col0 * (size_t)v2_n;
+        v2_assemble_kernel<<<blocks, 256, 0, v2_stream>>>(
+            v2_n, t.nc, t.col0, t.jatl, v2_nl, v2_ngaunt, v2_maxlocal,
+            v2_row_atom, v2_row_l, v2_row_m, v2_row_gntcol, v2_row_tlk,
+            dcl, dcm, dci, dy, dh, da, v2_gnt, out);
+        V2_CHECK(cudaGetLastError(), "assemble_kernel_all_coords_sync");
+        if (host_lu) {
+          V2_CHECK(cudaMemcpyAsync(v2_host_matrix + (size_t)t.col0 * (size_t)v2_n, v2_tile,
+                                   count * sizeof(cuComplex), cudaMemcpyDeviceToHost, v2_stream),
+                   "download_tile_all_coords");
+          V2_CHECK(cudaStreamSynchronize(v2_stream), "download_tile_all_sync");
+        } else {
+          V2_CHECK(cudaStreamSynchronize(v2_stream), "assemble_all_sync");
+        }
+      }
+    }
+  }
+
+  V2_CHECK(cudaStreamSynchronize(v2_stream), "assemble_all_coords_tail_sync");
+  if (dcl) cudaFree(dcl);
+  if (dcm) cudaFree(dcm);
+  if (dci) cudaFree(dci);
+  cudaFree(d_batch_y);
+  cudaFree(d_batch_h);
+  cudaFree(d_batch_a);
   v2_build_s += v2_now() - t0;
 }
 
