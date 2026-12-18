@@ -55,9 +55,7 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cusolverDn.h>
-#ifndef MSSPEC_NO_MAGMA
 #include <magma_v2.h>
-#endif
 
 #include "half_lu.cuh"
 #include "lblock_lu.cuh"
@@ -122,9 +120,7 @@ static cublasHandle_t v2_blas_panel = NULL;
 static cublasLtHandle_t v2_lt = NULL;
 static cusolverDnHandle_t v2_solver = NULL;
 static int v2_use_magma = 0;
-#ifndef MSSPEC_NO_MAGMA
 static magma_queue_t v2_magma_queue = NULL;
-#endif
 static int *v2_ipiv_host = NULL;
 static cuComplex *v2_host_matrix = NULL;  /* magma_host_*: FP32 matrix in pinned host memory */
 static half_lu::HalfLU v2_hl;          /* fp16_lu* / lblock_fp16_int8: FP16 matrix and blocked LU workspace */
@@ -277,6 +273,67 @@ static void v2_fail_half(const char *what, int n) {
   v2_fail(what, n);
 }
 
+/* =======================================================================================
+ * CSL + Recycled Nystrom Deflation Cache (MSSPEC_V2_CSL_RECYCLE=1) for Multi-Energy Scans
+ * ======================================================================================= */
+struct V2CslTask {
+  int col0, nc, jatl, lmj;
+};
+
+struct V2CslRecycleCache {
+  int valid = 0;
+  int n = 0, natoms = 0, nl = 0, ngaunt = 0, maxlocal = 0;
+  double k_anchor_re = 0.0, k_anchor_im = 0.0;
+  float gamma = 0.095f;
+  float m_scale = 1.0f;
+  int nys_r = 0;
+  int hit_count = 0;
+  cuComplex *d_Acsl_lu = NULL;
+  int *d_ipiv_csl = NULL;
+  __half *d_Mr = NULL;
+  __half *d_Mi = NULL;
+  cuComplex *d_U_tilde = NULL;
+  cuComplex *d_V_nys = NULL;
+  std::vector<float> h_xyz;
+  std::vector<V2CslTask> tasks;
+};
+
+static V2CslRecycleCache v2_csl_cache;
+static int v2_csl_active = 0;
+static std::vector<float> v2_cur_xyz;
+static std::vector<V2CslTask> v2_cur_tasks;
+
+static double v2_csl_env_double(const char *name, double defv) {
+  const char *s = getenv(name);
+  if (!s || !s[0]) return defv;
+  return atof(s);
+}
+
+static int v2_csl_env_int(const char *name, int defv) {
+  const char *s = getenv(name);
+  if (!s || !s[0]) return defv;
+  return atoi(s);
+}
+
+static void v2_csl_free(void) {
+  if (v2_csl_cache.d_Acsl_lu) { cudaFree(v2_csl_cache.d_Acsl_lu); v2_csl_cache.d_Acsl_lu = NULL; }
+  if (v2_csl_cache.d_ipiv_csl) { cudaFree(v2_csl_cache.d_ipiv_csl); v2_csl_cache.d_ipiv_csl = NULL; }
+  if (v2_csl_cache.d_Mr) { cudaFree(v2_csl_cache.d_Mr); v2_csl_cache.d_Mr = NULL; }
+  if (v2_csl_cache.d_Mi) { cudaFree(v2_csl_cache.d_Mi); v2_csl_cache.d_Mi = NULL; }
+  if (v2_csl_cache.d_U_tilde) { cudaFree(v2_csl_cache.d_U_tilde); v2_csl_cache.d_U_tilde = NULL; }
+  if (v2_csl_cache.d_V_nys) { cudaFree(v2_csl_cache.d_V_nys); v2_csl_cache.d_V_nys = NULL; }
+  v2_csl_cache.h_xyz.clear();
+  v2_csl_cache.tasks.clear();
+  v2_csl_cache.valid = 0;
+  v2_csl_cache.n = 0;
+  v2_csl_cache.nys_r = 0;
+  v2_csl_cache.hit_count = 0;
+}
+
+__attribute__((destructor)) static void msspec_v2_gpu_destructor(void) {
+  v2_csl_free();
+}
+
 static int v2_init_gpu(void) {
   cudaError_t e = cudaSetDevice(0);
   if (e != cudaSuccess) {
@@ -332,6 +389,12 @@ static int v2_init_gpu(void) {
                    wA, CUDA_R_16F, 64, wB, CUDA_R_16F, 64, &fone,
                    wC, CUDA_R_16F, 64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
       {
+        const __half hm1 = __float2half(-1.0f), hone = __float2half(1.0f);
+        cublasGemmEx(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &hm1,
+                     wA, CUDA_R_16F, 64, wB, CUDA_R_16F, 64, &hone,
+                     wC, CUDA_R_16F, 64, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+      }
+      {
         cublasLtMatmulDesc_t desc = NULL;
         cublasLtMatrixLayout_t lay = NULL;
         cublasOperation_t opN = CUBLAS_OP_N;
@@ -376,7 +439,6 @@ static int v2_init_gpu(void) {
     cudaGetLastError();
   }
   if (v2_use_magma) {
-#ifndef MSSPEC_NO_MAGMA
     if (magma_init() != MAGMA_SUCCESS) {
       snprintf(v2_init_what, sizeof v2_init_what, "init:magma_init");
       return 1;
@@ -387,10 +449,6 @@ static int v2_init_gpu(void) {
       snprintf(v2_init_what, sizeof v2_init_what, "init:magma_queue");
       return 1;
     }
-#else
-    snprintf(v2_init_what, sizeof v2_init_what, "init:magma_not_compiled");
-    return 1;
-#endif
   }
   return 0;
 }
@@ -662,7 +720,7 @@ __device__ __forceinline__ void v2_eval_pair_yh_att_fp32_one(
     }
   }
 
-  // 2. Spherical Hankel function h_l^(1)(krkj) = j_l + i * n_l via ldexpf(+-96) Miller + FP64 Neumann upward
+  // 2. Spherical Hankel function h_l^(1)(krkj) = j_l + i * n_l via ldexpf(+-96) Miller + Neumann recurrences
   const float krkj = vk_re * rkj;
   if (fabsf(krkj) < 1.0e-6f) {
     hpair[h_off + 0] = make_cuComplex(1.0f, 0.0f);
@@ -850,7 +908,6 @@ static void v2_factor(int N) {
     return;
   }
   if (v2_is_magma_host(v2_method)) {
-#ifndef MSSPEC_NO_MAGMA
     /* magma_cgetrf: CPU interface, hybrid; MAGMA moves blocks to the GPU itself. Pivots are 1-based (LAPACK). */
     magma_int_t info = 0;
     if (magma_cgetrf(N, N, v2_host_matrix, N, v2_ipiv_host, &info) !=
@@ -859,12 +916,8 @@ static void v2_factor(int N) {
     V2_CHECK(cudaDeviceSynchronize(), "magma_host_getrf_sync");
     if (info != 0) v2_fail_code("magma_host_getrf_info", info, N);
     return;
-#else
-    v2_fail("magma_not_compiled", N);
-#endif
   }
   if (v2_use_magma) {
-#ifndef MSSPEC_NO_MAGMA
     magma_int_t info = 0;
     if (magma_cgetrf_gpu(N, N, v2_matrix, N, v2_ipiv_host, &info) !=
         MAGMA_SUCCESS)
@@ -872,9 +925,6 @@ static void v2_factor(int N) {
     V2_CHECK(cudaDeviceSynchronize(), "magma_getrf_sync");
     if (info != 0) v2_fail_code("magma_getrf_info", info, N);
     return;
-#else
-    v2_fail("magma_not_compiled", N);
-#endif
   }
   if (cusolverDnCgetrf(v2_solver, N, N, v2_matrix, N, v2_work, v2_ipiv,
                        v2_info) != CUSOLVER_STATUS_SUCCESS)
@@ -906,7 +956,6 @@ static void v2_solve32(int N, int R, cuComplex *rhs, int pass) {
     return;
   }
   if (v2_use_magma) {
-#ifndef MSSPEC_NO_MAGMA
     magma_int_t info = 0;
     if (magma_cgetrs_gpu(MagmaNoTrans, N, R, v2_matrix, N, v2_ipiv_host, rhs,
                          N, &info) != MAGMA_SUCCESS)
@@ -914,9 +963,6 @@ static void v2_solve32(int N, int R, cuComplex *rhs, int pass) {
     V2_CHECK(cudaDeviceSynchronize(), "magma_getrs_sync");
     if (info != 0) v2_fail_code("magma_getrs_info", info, N);
     return;
-#else
-    v2_fail("magma_not_compiled", N);
-#endif
   }
   if (cusolverDnCgetrs(v2_solver, CUBLAS_OP_N, N, R, v2_matrix, N, v2_ipiv,
                        rhs, N, v2_info) != CUSOLVER_STATUS_SUCCESS)
@@ -926,6 +972,983 @@ static void v2_solve32(int N, int R, cuComplex *rhs, int pass) {
   V2_CHECK(cudaMemcpy(&info, v2_info, sizeof(int), cudaMemcpyDeviceToHost),
            "memcpy_getrs_info");
   if (info != 0) v2_fail_code("cusolver_getrs_info", info, N);
+}
+
+/* =======================================================================================
+ * CSL + Recycled Nystrom Kernels & Preconditioned Simultaneous FGMRES
+ * ======================================================================================= */
+__global__ void v2_k_csl_set_eye(int N, cuComplex *M) {
+  const size_t tot = (size_t)N * (size_t)N;
+  for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < tot;
+       t += (size_t)gridDim.x * blockDim.x) {
+    const int r = (int)(t % (size_t)N);
+    const int c = (int)(t / (size_t)N);
+    M[t] = (r == c) ? make_cuComplex(1.0f, 0.0f) : make_cuComplex(0.0f, 0.0f);
+  }
+}
+
+__global__ void v2_k_csl_c32_to_planar_h16(
+    size_t count, float inv_scale, const cuComplex *__restrict__ src,
+    __half *__restrict__ dst_re, __half *__restrict__ dst_im) {
+  for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < count;
+       t += (size_t)gridDim.x * blockDim.x) {
+    const cuComplex v = src[t];
+    dst_re[t] = __float2half_rn(v.x * inv_scale);
+    dst_im[t] = __float2half_rn(v.y * inv_scale);
+  }
+}
+
+__global__ void v2_k_csl_col_scale_h16(
+    int N, int R, const cuComplex *__restrict__ src,
+    __half *__restrict__ dst_re, __half *__restrict__ dst_im,
+    float *__restrict__ col_scales) {
+  const int r = blockIdx.x;
+  if (r >= R) return;
+  __shared__ float sm[256];
+  const cuComplex *scol = src + (size_t)r * (size_t)N;
+  float mx = 0.0f;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) {
+    const cuComplex v = scol[i];
+    mx = fmaxf(mx, fmaxf(fabsf(v.x), fabsf(v.y)));
+  }
+  sm[threadIdx.x] = mx;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
+    __syncthreads();
+  }
+  const float col_max = sm[0];
+  const float inv = (col_max > 1e-20f) ? (1.0f / col_max) : 0.0f;
+  if (threadIdx.x == 0) col_scales[r] = col_max;
+  __half *dr = dst_re + (size_t)r * (size_t)N;
+  __half *di = dst_im + (size_t)r * (size_t)N;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) {
+    const cuComplex v = scol[i];
+    dr[i] = __float2half_rn(v.x * inv);
+    di[i] = __float2half_rn(v.y * inv);
+  }
+}
+
+__global__ void v2_k_csl_unpack_c32(
+    int N, int R, float m_scale, const float *__restrict__ col_scales,
+    const float *__restrict__ yr, const float *__restrict__ yi,
+    cuComplex *__restrict__ dst) {
+  const size_t tot = (size_t)N * (size_t)R;
+  for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < tot;
+       t += (size_t)gridDim.x * blockDim.x) {
+    const int r = (int)(t / (size_t)N);
+    const float s = m_scale * col_scales[r];
+    dst[t] = make_cuComplex(yr[t] * s, yi[t] * s);
+  }
+}
+
+__global__ void v2_k_csl_sub_c32(
+    size_t count, const cuComplex *__restrict__ a, const cuComplex *__restrict__ b,
+    cuComplex *__restrict__ c) {
+  for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < count;
+       t += (size_t)gridDim.x * blockDim.x) {
+    c[t] = make_cuComplex(a[t].x - b[t].x, a[t].y - b[t].y);
+  }
+}
+
+__global__ void v2_k_csl_col_norms(int N, int R, const cuComplex *__restrict__ X, float *__restrict__ norms) {
+  const int r = blockIdx.x;
+  if (r >= R) return;
+  __shared__ float sm[256];
+  const cuComplex *xc = X + (size_t)r * (size_t)N;
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) {
+    const cuComplex v = xc[i];
+    sum += v.x * v.x + v.y * v.y;
+  }
+  sm[threadIdx.x] = sum;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sm[threadIdx.x] += sm[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) norms[r] = sqrtf(sm[0]);
+}
+
+__global__ void v2_k_csl_normalize_col(
+    int N, int R, const cuComplex *__restrict__ src, const float *__restrict__ norms,
+    cuComplex *__restrict__ dst) {
+  const int r = blockIdx.x;
+  if (r >= R) return;
+  const float inv = (norms[r] > 1e-24f) ? (1.0f / norms[r]) : 0.0f;
+  const cuComplex *sc = src + (size_t)r * (size_t)N;
+  cuComplex *dc = dst + (size_t)r * (size_t)N;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) {
+    const cuComplex v = sc[i];
+    dc[i] = make_cuComplex(v.x * inv, v.y * inv);
+  }
+}
+
+__global__ void v2_k_csl_gmres_mgs_step(
+    int N, int R, int j, int m_max,
+    cuComplex *__restrict__ V_all,
+    cuComplex *__restrict__ W,
+    cuComplex *__restrict__ H_step) {
+  const int r = blockIdx.x;
+  if (r >= R) return;
+  __shared__ float sm_re[256];
+  __shared__ float sm_im[256];
+  const size_t nr_stride = (size_t)N * (size_t)R;
+  cuComplex *Wr = W + (size_t)r * (size_t)N;
+  cuComplex *Hr = H_step + (size_t)r * (size_t)(m_max + 1);
+
+  for (int i = 0; i <= j; ++i) {
+    const cuComplex *Vir = V_all + (size_t)i * nr_stride + (size_t)r * (size_t)N;
+    float sr = 0.0f, si = 0.0f;
+    for (int k = threadIdx.x; k < N; k += blockDim.x) {
+      const cuComplex vi = Vir[k];
+      const cuComplex wv = Wr[k];
+      sr += vi.x * wv.x + vi.y * wv.y;
+      si += vi.x * wv.y - vi.y * wv.x;
+    }
+    sm_re[threadIdx.x] = sr;
+    sm_im[threadIdx.x] = si;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+      if (threadIdx.x < s) {
+        sm_re[threadIdx.x] += sm_re[threadIdx.x + s];
+        sm_im[threadIdx.x] += sm_im[threadIdx.x + s];
+      }
+      __syncthreads();
+    }
+    const float hr = sm_re[0], hi = sm_im[0];
+    if (threadIdx.x == 0) Hr[i] = make_cuComplex(hr, hi);
+    __syncthreads();
+    for (int k = threadIdx.x; k < N; k += blockDim.x) {
+      const cuComplex vi = Vir[k];
+      cuComplex wv = Wr[k];
+      wv.x -= hr * vi.x - hi * vi.y;
+      wv.y -= hr * vi.y + hi * vi.x;
+      Wr[k] = wv;
+    }
+    __syncthreads();
+  }
+
+  float n2 = 0.0f;
+  for (int k = threadIdx.x; k < N; k += blockDim.x) {
+    const cuComplex wv = Wr[k];
+    n2 += wv.x * wv.x + wv.y * wv.y;
+  }
+  sm_re[threadIdx.x] = n2;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sm_re[threadIdx.x] += sm_re[threadIdx.x + s];
+    __syncthreads();
+  }
+  const float nrm = sqrtf(sm_re[0]);
+  if (threadIdx.x == 0) Hr[j + 1] = make_cuComplex(nrm, 0.0f);
+  const float inv = (nrm > 1e-24f) ? (1.0f / nrm) : 0.0f;
+  cuComplex *Vnext = V_all + (size_t)(j + 1) * nr_stride + (size_t)r * (size_t)N;
+  for (int k = threadIdx.x; k < N; k += blockDim.x) {
+    const cuComplex wv = Wr[k];
+    Vnext[k] = make_cuComplex(wv.x * inv, wv.y * inv);
+  }
+}
+
+__global__ void v2_k_csl_fgmres_accum_x(
+    int N, int R, int iters, int m_max,
+    const cuComplex *__restrict__ Z_all,
+    const cuComplex *__restrict__ y_coeff,
+    cuComplex *__restrict__ X) {
+  const size_t tot = (size_t)N * (size_t)R;
+  const size_t nr_stride = (size_t)N * (size_t)R;
+  for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < tot;
+       t += (size_t)gridDim.x * blockDim.x) {
+    const int r = (int)(t / (size_t)N);
+    const int row = (int)(t % (size_t)N);
+    const cuComplex *yc = y_coeff + (size_t)r * (size_t)m_max;
+    float sx = 0.0f, sy = 0.0f;
+    for (int k = 0; k < iters; ++k) {
+      const cuComplex z = Z_all[(size_t)k * nr_stride + (size_t)r * (size_t)N + (size_t)row];
+      const cuComplex c = yc[k];
+      sx += z.x * c.x - z.y * c.y;
+      sy += z.x * c.y + z.y * c.x;
+    }
+    X[t] = make_cuComplex(X[t].x + sx, X[t].y + sy);
+  }
+}
+
+// Host small-matrix regularized inverse (C^H C + reg^2 I)^{-1} C^H for Nystrom (r <= 32).
+static bool v2_csl_pinv_small(int r, double reg_rel, const cuComplex *h_A, cuComplex *h_inv) {
+  std::vector<std::complex<double>> A(r * r), G(r * r, {0.0, 0.0}), Rhs(r * r, {0.0, 0.0});
+  double nrm2 = 0.0;
+  for (int i = 0; i < r * r; ++i) {
+    A[i] = std::complex<double>(h_A[i].x, h_A[i].y);
+    nrm2 += std::norm(A[i]);
+  }
+  const double eps2 = std::max(1e-18, (reg_rel * reg_rel) * (nrm2 / std::max(1, r)));
+  for (int j = 0; j < r; ++j) {
+    for (int i = 0; i < r; ++i) {
+      std::complex<double> s = 0.0;
+      for (int k = 0; k < r; ++k) s += std::conj(A[k + i * r]) * A[k + j * r];
+      if (i == j) s += eps2;
+      G[i + j * r] = s;
+      Rhs[i + j * r] = std::conj(A[j + i * r]);
+    }
+  }
+  for (int p = 0; p < r; ++p) {
+    int piv = p;
+    double best = std::abs(G[p + p * r]);
+    for (int i = p + 1; i < r; ++i) {
+      double v = std::abs(G[i + p * r]);
+      if (v > best) { best = v; piv = i; }
+    }
+    if (best < 1e-30) return false;
+    if (piv != p) {
+      for (int j = 0; j < r; ++j) {
+        std::swap(G[p + j * r], G[piv + j * r]);
+        std::swap(Rhs[p + j * r], Rhs[piv + j * r]);
+      }
+    }
+    const std::complex<double> invp = 1.0 / G[p + p * r];
+    for (int j = p; j < r; ++j) G[p + j * r] *= invp;
+    for (int j = 0; j < r; ++j) Rhs[p + j * r] *= invp;
+    for (int i = 0; i < r; ++i) {
+      if (i == p) continue;
+      const std::complex<double> f = G[i + p * r];
+      if (std::abs(f) == 0.0) continue;
+      for (int j = p; j < r; ++j) G[i + j * r] -= f * G[p + j * r];
+      for (int j = 0; j < r; ++j) Rhs[i + j * r] -= f * Rhs[p + j * r];
+    }
+  }
+  for (int i = 0; i < r * r; ++i) {
+    if (!std::isfinite(Rhs[i].real()) || !std::isfinite(Rhs[i].imag())) return false;
+    h_inv[i] = make_cuComplex((float)Rhs[i].real(), (float)Rhs[i].imag());
+  }
+  return true;
+}
+
+// Host upper-Hessenberg least squares min || beta * e_0 - H(0:k+1, 0:k) * y ||_2 via Givens rotations.
+static double v2_csl_solve_hess_ls(
+    int k_steps, int m_max, float beta0, const cuComplex *h_H, cuComplex *y_out) {
+  const int rows = k_steps + 1;
+  std::vector<std::complex<double>> R((rows) * k_steps, {0.0, 0.0});
+  std::vector<std::complex<double>> g(rows, {0.0, 0.0});
+  g[0] = std::complex<double>((double)beta0, 0.0);
+  for (int col = 0; col < k_steps; ++col) {
+    for (int row = 0; row <= col + 1; ++row) {
+      const cuComplex hv = h_H[col * (m_max + 1) + row];
+      R[row + col * rows] = std::complex<double>((double)hv.x, (double)hv.y);
+    }
+  }
+  for (int col = 0; col < k_steps; ++col) {
+    const std::complex<double> a = R[col + col * rows];
+    const std::complex<double> b = R[(col + 1) + col * rows];
+    const double d = std::hypot(std::abs(a), std::abs(b));
+    if (d < 1e-30) continue;
+    const std::complex<double> c = std::conj(a) / d;
+    const std::complex<double> s = std::conj(b) / d;
+    for (int j = col; j < k_steps; ++j) {
+      const std::complex<double> t0 = R[col + j * rows];
+      const std::complex<double> t1 = R[(col + 1) + j * rows];
+      R[col + j * rows] = c * t0 + s * t1;
+      R[(col + 1) + j * rows] = -std::conj(s) * t0 + std::conj(c) * t1;
+    }
+    const std::complex<double> g0 = g[col];
+    const std::complex<double> g1 = g[col + 1];
+    g[col] = c * g0 + s * g1;
+    g[col + 1] = -std::conj(s) * g0 + std::conj(c) * g1;
+  }
+  std::vector<std::complex<double>> y(k_steps, {0.0, 0.0});
+  for (int i = k_steps - 1; i >= 0; --i) {
+    std::complex<double> rhs = g[i];
+    for (int j = i + 1; j < k_steps; ++j) rhs -= R[i + j * rows] * y[j];
+    const double diag = std::abs(R[i + i * rows]);
+    y[i] = (diag > 1e-30) ? (rhs / R[i + i * rows]) : std::complex<double>(0.0, 0.0);
+  }
+  for (int i = 0; i < k_steps; ++i) y_out[i] = make_cuComplex((float)y[i].real(), (float)y[i].imag());
+  return (beta0 > 1e-24f) ? (std::abs(g[k_steps]) / (double)beta0) : 0.0;
+}
+
+__global__ void v2_k_csl_set_perm_mat(int N, const int *__restrict__ perm, cuComplex *M) {
+  const int r = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (r < N) {
+    M[(size_t)r + (size_t)perm[r] * (size_t)N] = make_cuComplex(1.0f, 0.0f);
+  }
+}
+
+static bool v2_csl_apply_M(
+    int N, int R, bool adjoint,
+    const cuComplex *d_in, cuComplex *d_out,
+    __half *d_Xr, __half *d_Xi, float *d_Yr, float *d_Yi, float *d_col_scales) {
+  if (v2_csl_cache.d_Mr != NULL && v2_csl_cache.d_Mi != NULL) {
+    const float fone = 1.0f, fzero = 0.0f;
+    const float sgn_im = adjoint ? -1.0f : 1.0f;
+    const float sgn_cross = adjoint ? 1.0f : -1.0f;
+    const cublasOperation_t opM = adjoint ? CUBLAS_OP_T : CUBLAS_OP_N;
+
+    v2_k_csl_col_scale_h16<<<R, 256, 0, v2_stream>>>(N, R, d_in, d_Xr, d_Xi, d_col_scales);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    cublasSetStream(v2_blas, v2_stream);
+    cublasSetMathMode(v2_blas, CUBLAS_DEFAULT_MATH);
+
+    if (cublasGemmEx(v2_blas, opM, CUBLAS_OP_N, N, R, N, &fone,
+                     v2_csl_cache.d_Mr, CUDA_R_16F, N, d_Xr, CUDA_R_16F, N, &fzero,
+                     d_Yr, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS ||
+        cublasGemmEx(v2_blas, opM, CUBLAS_OP_N, N, R, N, &sgn_cross,
+                     v2_csl_cache.d_Mi, CUDA_R_16F, N, d_Xi, CUDA_R_16F, N, &fone,
+                     d_Yr, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS ||
+        cublasGemmEx(v2_blas, opM, CUBLAS_OP_N, N, R, N, &fone,
+                     v2_csl_cache.d_Mr, CUDA_R_16F, N, d_Xi, CUDA_R_16F, N, &fzero,
+                     d_Yi, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS ||
+        cublasGemmEx(v2_blas, opM, CUBLAS_OP_N, N, R, N, &sgn_im,
+                     v2_csl_cache.d_Mi, CUDA_R_16F, N, d_Xr, CUDA_R_16F, N, &fone,
+                     d_Yi, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    const size_t tot = (size_t)N * (size_t)R;
+    v2_k_csl_unpack_c32<<<(int)((tot + 255) / 256), 256, 0, v2_stream>>>(
+        N, R, v2_csl_cache.m_scale, d_col_scales, d_Yr, d_Yi, d_out);
+    return cudaGetLastError() == cudaSuccess;
+  }
+
+  if (!v2_csl_cache.d_Acsl_lu || !v2_csl_cache.d_ipiv_csl) return false;
+  const size_t nr = (size_t)N * (size_t)R;
+  if (cudaMemcpyAsync(d_out, d_in, nr * sizeof(cuComplex), cudaMemcpyDeviceToDevice, v2_stream) != cudaSuccess)
+    return false;
+  return cusolverDnCgetrs(v2_solver, adjoint ? CUBLAS_OP_C : CUBLAS_OP_N,
+                          N, R, v2_csl_cache.d_Acsl_lu, N, v2_csl_cache.d_ipiv_csl,
+                          d_out, N, v2_info) == CUSOLVER_STATUS_SUCCESS;
+}
+
+static bool v2_csl_promote_fp16(int N) {
+  if (v2_csl_cache.d_Mr != NULL || !v2_csl_cache.d_Acsl_lu || !v2_csl_cache.d_ipiv_csl) return true;
+  const size_t nn = (size_t)N * (size_t)N;
+  cuComplex *d_Mcsl = NULL;
+  int *d_perm = NULL;
+  auto cleanup_p = [&]() {
+    if (d_perm) cudaFree(d_perm);
+    if (d_Mcsl) cudaFree(d_Mcsl);
+  };
+
+  std::vector<int> h_ipiv(N), h_perm(N);
+  if (cudaMemcpy(h_ipiv.data(), v2_csl_cache.d_ipiv_csl, (size_t)N * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess)
+    return false;
+  for (int i = 0; i < N; ++i) h_perm[i] = i;
+  for (int i = 0; i < N; ++i) {
+    int piv = h_ipiv[i] - 1;
+    if (piv >= 0 && piv < N && piv != i) std::swap(h_perm[i], h_perm[piv]);
+  }
+  if (cudaMalloc((void **)&d_Mcsl, nn * sizeof(cuComplex)) != cudaSuccess ||
+      cudaMalloc((void **)&d_perm, (size_t)N * sizeof(int)) != cudaSuccess ||
+      cudaMemsetAsync(d_Mcsl, 0, nn * sizeof(cuComplex), v2_stream) != cudaSuccess ||
+      cudaMemcpyAsync(d_perm, h_perm.data(), (size_t)N * sizeof(int), cudaMemcpyHostToDevice, v2_stream) != cudaSuccess) {
+    cudaGetLastError();
+    cleanup_p();
+    return false;
+  }
+  v2_k_csl_set_perm_mat<<<(N + 255) / 256, 256, 0, v2_stream>>>(N, d_perm, d_Mcsl);
+  cudaFree(d_perm); d_perm = NULL;
+
+  const cuComplex cone_trsm = make_cuComplex(1.0f, 0.0f);
+  cublasSetStream(v2_blas, v2_stream);
+  cublasSetMathMode(v2_blas, CUBLAS_DEFAULT_MATH);
+  if (cublasCtrsm(v2_blas, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT,
+                  N, N, &cone_trsm, v2_csl_cache.d_Acsl_lu, N, d_Mcsl, N) != CUBLAS_STATUS_SUCCESS ||
+      cublasCtrsm(v2_blas, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                  N, N, &cone_trsm, v2_csl_cache.d_Acsl_lu, N, d_Mcsl, N) != CUBLAS_STATUS_SUCCESS ||
+      cudaStreamSynchronize(v2_stream) != cudaSuccess) {
+    cleanup_p();
+    return false;
+  }
+
+  int idx_max = 1;
+  float max_elem = 1.0f;
+  cublasIsamax(v2_blas, (int)(2 * nn), (const float *)d_Mcsl, 1, &idx_max);
+  cudaMemcpy(&max_elem, (const float *)d_Mcsl + (idx_max - 1), sizeof(float), cudaMemcpyDeviceToHost);
+  const float m_scale = fmaxf(1.0f, fabsf(max_elem) / 16384.0f);
+
+  __half *d_Mr_new = NULL, *d_Mi_new = NULL;
+  if (cudaMalloc((void **)&d_Mr_new, nn * sizeof(__half)) != cudaSuccess ||
+      cudaMalloc((void **)&d_Mi_new, nn * sizeof(__half)) != cudaSuccess) {
+    if (d_Mr_new) cudaFree(d_Mr_new);
+    if (d_Mi_new) cudaFree(d_Mi_new);
+    cudaGetLastError();
+    cleanup_p();
+    return false;
+  }
+  v2_k_csl_c32_to_planar_h16<<<(int)((nn + 255) / 256), 256, 0, v2_stream>>>(
+      nn, 1.0f / m_scale, d_Mcsl, d_Mr_new, d_Mi_new);
+  cudaStreamSynchronize(v2_stream);
+  cleanup_p();
+
+  // Free LU buffers now that planar FP16 inverse is ready
+  cudaFree(v2_csl_cache.d_Acsl_lu); v2_csl_cache.d_Acsl_lu = NULL;
+  cudaFree(v2_csl_cache.d_ipiv_csl); v2_csl_cache.d_ipiv_csl = NULL;
+  v2_csl_cache.d_Mr = d_Mr_new;
+  v2_csl_cache.d_Mi = d_Mi_new;
+  v2_csl_cache.m_scale = m_scale;
+  return true;
+}
+
+static bool v2_csl_build_anchor(int N) {
+  v2_csl_free();
+  if (!v2_gpu_pairs_ready || v2_cur_tasks.empty()) return false;
+  const float gamma = (float)v2_csl_env_double("MSSPEC_V2_CSL_GAMMA", 0.095);
+  const int nys_req = v2_csl_env_int("MSSPEC_V2_CSL_NYS_RANK", 24);
+  const size_t nn = (size_t)N * (size_t)N;
+
+  cuComplex *d_Acsl = NULL;
+  int *d_ipiv = NULL;
+  const size_t y_stride_batch = (size_t)(2 * v2_nl + 1) * (size_t)(4 * v2_nl + 1) * (size_t)v2_natoms;
+  const size_t h_stride_batch = (size_t)(2 * v2_nl + 1) * (size_t)v2_natoms;
+  const size_t a_stride_batch = (size_t)v2_natoms;
+  cuComplex *d_batch_y = NULL, *d_batch_h = NULL, *d_batch_a = NULL;
+  int *dcl = NULL, *dcm = NULL, *dci = NULL;
+
+  auto cleanup_ab = [&]() {
+    if (dci) cudaFree(dci);
+    if (dcm) cudaFree(dcm);
+    if (dcl) cudaFree(dcl);
+    if (d_batch_a) cudaFree(d_batch_a);
+    if (d_batch_h) cudaFree(d_batch_h);
+    if (d_batch_y) cudaFree(d_batch_y);
+    if (d_ipiv) cudaFree(d_ipiv);
+    if (d_Acsl) cudaFree(d_Acsl);
+  };
+
+  if (cudaMalloc((void **)&d_Acsl, nn * sizeof(cuComplex)) != cudaSuccess ||
+      cudaMalloc((void **)&d_ipiv, (size_t)N * sizeof(int)) != cudaSuccess ||
+      cudaMalloc((void **)&dcl, (size_t)v2_maxlocal * sizeof(int)) != cudaSuccess ||
+      cudaMalloc((void **)&dcm, (size_t)v2_maxlocal * sizeof(int)) != cudaSuccess ||
+      cudaMalloc((void **)&dci, (size_t)v2_maxlocal * sizeof(int)) != cudaSuccess) {
+    cleanup_ab(); return false;
+  }
+
+  int batch_max = 0;
+  for (int b : {8, 4, 2, 1}) {
+    const size_t sb = (size_t)b;
+    if (cudaMalloc((void **)&d_batch_y, sb * y_stride_batch * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_batch_h, sb * h_stride_batch * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_batch_a, sb * a_stride_batch * sizeof(cuComplex)) == cudaSuccess) {
+      batch_max = b;
+      break;
+    }
+    cudaGetLastError();
+    if (d_batch_y) { cudaFree(d_batch_y); d_batch_y = NULL; }
+    if (d_batch_h) { cudaFree(d_batch_h); d_batch_h = NULL; }
+    if (d_batch_a) { cudaFree(d_batch_a); d_batch_a = NULL; }
+  }
+  if (batch_max == 0) { cleanup_ab(); return false; }
+
+  std::vector<int> col_l(v2_maxlocal), col_m(v2_maxlocal), col_ind(v2_maxlocal);
+  const int pblocks = (v2_natoms + 31) / 32;
+  const int ntasks = (int)v2_cur_tasks.size();
+  int cached_lmj = -1;
+  const float vk_im_csl = (float)(v2_vk_im + (double)gamma);
+
+  for (int base = 0; base < ntasks; base += batch_max) {
+    const int bcount = (ntasks - base < batch_max) ? (ntasks - base) : batch_max;
+    V2PairBatch batch{};
+    batch.count = bcount;
+    for (int bi = 0; bi < bcount; ++bi) {
+      batch.jatl[bi] = v2_cur_tasks[base + bi].jatl;
+      batch.lmj[bi] = v2_cur_tasks[base + bi].lmj;
+    }
+    const dim3 pgrid((unsigned int)pblocks, (unsigned int)bcount);
+    v2_eval_pair_yh_att_fp32_batch_kernel<<<pgrid, 32, 0, v2_stream>>>(
+        batch, v2_natoms, v2_nl, (float)v2_vk_re, vk_im_csl,
+        v2_atom_xyz, v2_atom_lm,
+        d_batch_y, y_stride_batch, d_batch_h, h_stride_batch, d_batch_a, a_stride_batch);
+    for (int bi = 0; bi < bcount; ++bi) {
+      const V2CslTask &t = v2_cur_tasks[base + bi];
+      if (t.lmj != cached_lmj) {
+        int pos = 0;
+        for (int lj = 0; lj <= t.lmj; ++lj) {
+          const int ilj = lj * lj + lj + 1;
+          for (int mj = -lj; mj <= lj; ++mj) {
+            col_l[pos] = lj; col_m[pos] = mj; col_ind[pos] = ilj + mj; ++pos;
+          }
+        }
+        cached_lmj = t.lmj;
+      }
+      if (cudaMemcpyAsync(dcl, col_l.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream) != cudaSuccess ||
+          cudaMemcpyAsync(dcm, col_m.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream) != cudaSuccess ||
+          cudaMemcpyAsync(dci, col_ind.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream) != cudaSuccess) {
+        cleanup_ab(); return false;
+      }
+      const cuComplex *dy = d_batch_y + (size_t)bi * y_stride_batch;
+      const cuComplex *dh = d_batch_h + (size_t)bi * h_stride_batch;
+      const cuComplex *da = d_batch_a + (size_t)bi * a_stride_batch;
+      const size_t count = (size_t)N * (size_t)t.nc;
+      v2_assemble_kernel<<<(int)((count + 255) / 256), 256, 0, v2_stream>>>(
+          N, t.nc, t.col0, t.jatl, v2_nl, v2_ngaunt, v2_maxlocal,
+          v2_row_atom, v2_row_l, v2_row_m, v2_row_gntcol, v2_row_tlk,
+          dcl, dcm, dci, dy, dh, da, v2_gnt, d_Acsl + (size_t)t.col0 * (size_t)N);
+    }
+  }
+  cudaFree(d_batch_a); d_batch_a = NULL;
+  cudaFree(d_batch_h); d_batch_h = NULL;
+  cudaFree(d_batch_y); d_batch_y = NULL;
+  cudaFree(dci); dci = NULL;
+  cudaFree(dcm); dcm = NULL;
+  cudaFree(dcl); dcl = NULL;
+
+  int info = 0;
+  if (cusolverDnCgetrf(v2_solver, N, N, d_Acsl, N, v2_work, d_ipiv, v2_info) != CUSOLVER_STATUS_SUCCESS ||
+      cudaStreamSynchronize(v2_stream) != cudaSuccess ||
+      cudaMemcpy(&info, v2_info, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess || info != 0) {
+    cleanup_ab(); return false;
+  }
+
+  v2_csl_cache.d_Acsl_lu = d_Acsl; d_Acsl = NULL;
+  v2_csl_cache.d_ipiv_csl = d_ipiv; d_ipiv = NULL;
+  v2_csl_cache.d_Mr = NULL;
+  v2_csl_cache.d_Mi = NULL;
+  v2_csl_cache.m_scale = 1.0f;
+  v2_csl_cache.valid = 1;
+  v2_csl_cache.n = N;
+  v2_csl_cache.natoms = v2_natoms;
+  v2_csl_cache.nl = v2_nl;
+  v2_csl_cache.ngaunt = v2_ngaunt;
+  v2_csl_cache.maxlocal = v2_maxlocal;
+  v2_csl_cache.k_anchor_re = v2_vk_re;
+  v2_csl_cache.k_anchor_im = v2_vk_im;
+  v2_csl_cache.gamma = gamma;
+  v2_csl_cache.nys_r = 0;
+  v2_csl_cache.hit_count = 0;
+  v2_csl_cache.h_xyz = v2_cur_xyz;
+  v2_csl_cache.tasks = v2_cur_tasks;
+
+  // Build rank-r Generalized Nystrom deflation for E = I - M_CSL^{-1} A_anchor (via Cgetrs, zero N*N TRSM penalty)
+  const int r = (nys_req > 0 && N >= 32) ? std::min(nys_req, N / 4) : 0;
+  if (r > 0) {
+    const size_t nr = (size_t)N * (size_t)r;
+    const size_t rr = (size_t)r * (size_t)r;
+    cuComplex *d_Om = NULL, *d_tmp = NULL, *d_Y = NULL, *d_Z = NULL, *d_Unys = NULL, *d_small = NULL;
+    auto free_nys = [&]() {
+      if (d_small) cudaFree(d_small);
+      if (d_Unys) cudaFree(d_Unys);
+      if (d_Z) cudaFree(d_Z);
+      if (d_Y) cudaFree(d_Y);
+      if (d_tmp) cudaFree(d_tmp);
+      if (d_Om) cudaFree(d_Om);
+    };
+    if (cudaMalloc((void **)&d_Om, nr * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_tmp, nr * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_Y, nr * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_Z, nr * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_Unys, nr * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_small, rr * sizeof(cuComplex)) == cudaSuccess) {
+      std::vector<cuComplex> h_om(nr), h_small(rr), h_inv(rr);
+      uint64_t rng = 0x517cc1b727220a95ULL;
+      auto next_f = [&]() -> float {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        return ((float)((uint32_t)((rng * 0x2545F4914F6CDD1DULL) >> 32)) / 4294967296.0f) * 2.0f - 1.0f;
+      };
+      const float invs = 1.0f / sqrtf((float)(2 * N));
+      for (size_t i = 0; i < nr; ++i) h_om[i] = make_cuComplex(next_f() * invs, next_f() * invs);
+      cudaMemcpyAsync(d_Om, h_om.data(), nr * sizeof(cuComplex), cudaMemcpyHostToDevice, v2_stream);
+
+      const cuComplex cone = make_cuComplex(1.0f, 0.0f), czero = make_cuComplex(0.0f, 0.0f);
+      cublasSetMathMode(v2_blas, CUBLAS_DEFAULT_MATH);
+      bool nys_ok =
+          cublasCgemm(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, N, r, N, &cone, v2_matrix, N, d_Om, N, &czero, d_tmp, N) == CUBLAS_STATUS_SUCCESS &&
+          v2_csl_apply_M(N, r, false, d_tmp, d_Y, NULL, NULL, NULL, NULL, NULL);
+      if (nys_ok) {
+        v2_k_csl_sub_c32<<<(int)((nr + 255) / 256), 256, 0, v2_stream>>>(nr, d_Om, d_Y, d_Y);
+        nys_ok =
+            v2_csl_apply_M(N, r, true, d_Om, d_tmp, NULL, NULL, NULL, NULL, NULL) &&
+            cublasCgemm(v2_blas, CUBLAS_OP_C, CUBLAS_OP_N, N, r, N, &cone, v2_matrix, N, d_tmp, N, &czero, d_Z, N) == CUBLAS_STATUS_SUCCESS;
+      }
+      if (nys_ok) {
+        v2_k_csl_sub_c32<<<(int)((nr + 255) / 256), 256, 0, v2_stream>>>(nr, d_Om, d_Z, d_Z);
+        nys_ok =
+            cublasCgemm(v2_blas, CUBLAS_OP_C, CUBLAS_OP_N, r, r, N, &cone, d_Om, N, d_Y, N, &czero, d_small, r) == CUBLAS_STATUS_SUCCESS &&
+            cudaMemcpyAsync(h_small.data(), d_small, rr * sizeof(cuComplex), cudaMemcpyDeviceToHost, v2_stream) == cudaSuccess &&
+            cudaStreamSynchronize(v2_stream) == cudaSuccess &&
+            v2_csl_pinv_small(r, 0.05, h_small.data(), h_inv.data());
+      }
+      if (nys_ok &&
+          cudaMemcpyAsync(d_small, h_inv.data(), rr * sizeof(cuComplex), cudaMemcpyHostToDevice, v2_stream) == cudaSuccess &&
+          cublasCgemm(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, N, r, r, &cone, d_Y, N, d_small, r, &czero, d_Unys, N) == CUBLAS_STATUS_SUCCESS &&
+          cublasCgemm(v2_blas, CUBLAS_OP_C, CUBLAS_OP_N, r, r, N, &cone, d_Z, N, d_Unys, N, &czero, d_small, r) == CUBLAS_STATUS_SUCCESS &&
+          cudaMemcpyAsync(h_small.data(), d_small, rr * sizeof(cuComplex), cudaMemcpyDeviceToHost, v2_stream) == cudaSuccess &&
+          cudaStreamSynchronize(v2_stream) == cudaSuccess) {
+        for (int i = 0; i < r; ++i) {
+          for (int j = 0; j < r; ++j) {
+            cuComplex &e = h_small[i + j * r];
+            e.x = (i == j ? 1.0f : 0.0f) - e.x;
+            e.y = -e.y;
+          }
+        }
+        if (v2_csl_pinv_small(r, 0.20, h_small.data(), h_inv.data()) &&
+            cudaMalloc((void **)&v2_csl_cache.d_U_tilde, nr * sizeof(cuComplex)) == cudaSuccess &&
+            cudaMalloc((void **)&v2_csl_cache.d_V_nys, nr * sizeof(cuComplex)) == cudaSuccess &&
+            cudaMemcpyAsync(d_small, h_inv.data(), rr * sizeof(cuComplex), cudaMemcpyHostToDevice, v2_stream) == cudaSuccess &&
+            cublasCgemm(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, N, r, r, &cone, d_Unys, N, d_small, r, &czero, v2_csl_cache.d_U_tilde, N) == CUBLAS_STATUS_SUCCESS &&
+            cudaMemcpyAsync(v2_csl_cache.d_V_nys, d_Z, nr * sizeof(cuComplex), cudaMemcpyDeviceToDevice, v2_stream) == cudaSuccess &&
+            cudaStreamSynchronize(v2_stream) == cudaSuccess) {
+          v2_csl_cache.nys_r = r;
+        } else {
+          if (v2_csl_cache.d_U_tilde) { cudaFree(v2_csl_cache.d_U_tilde); v2_csl_cache.d_U_tilde = NULL; }
+          if (v2_csl_cache.d_V_nys) { cudaFree(v2_csl_cache.d_V_nys); v2_csl_cache.d_V_nys = NULL; }
+        }
+      }
+    }
+    free_nys();
+  }
+  return true;
+}
+
+static bool v2_csl_run_fgmres(
+    int N, int R, cuComplex *dev32_rhs, cuComplex *dev32_x,
+    double tol, int m_max, int &out_iters, double &out_rel_res) {
+  const size_t nr = (size_t)N * (size_t)R;
+  const size_t v_bytes = (size_t)(m_max + 1) * nr * sizeof(cuComplex);
+  const size_t z_bytes = (size_t)m_max * nr * sizeof(cuComplex);
+  const size_t h_step_cnt = (size_t)R * (size_t)(m_max + 1);
+  const int nys_r = v2_csl_cache.nys_r;
+
+  cuComplex *d_V = NULL, *d_Z = NULL, *d_W = NULL, *d_H_step = NULL, *d_ycoeff = NULL, *d_nys_c = NULL;
+  __half *d_Xr = NULL, *d_Xi = NULL;
+  float *d_Yr = NULL, *d_Yi = NULL, *d_cs = NULL, *d_norms = NULL;
+
+  auto cleanup_g = [&]() {
+    if (d_norms) cudaFree(d_norms);
+    if (d_cs) cudaFree(d_cs);
+    if (d_Yi) cudaFree(d_Yi);
+    if (d_Yr) cudaFree(d_Yr);
+    if (d_Xi) cudaFree(d_Xi);
+    if (d_Xr) cudaFree(d_Xr);
+    if (d_nys_c) cudaFree(d_nys_c);
+    if (d_ycoeff) cudaFree(d_ycoeff);
+    if (d_H_step) cudaFree(d_H_step);
+    if (d_W) cudaFree(d_W);
+    if (d_Z) cudaFree(d_Z);
+    if (d_V) cudaFree(d_V);
+  };
+
+  if (cudaMalloc((void **)&d_V, v_bytes) != cudaSuccess ||
+      cudaMalloc((void **)&d_Z, z_bytes) != cudaSuccess ||
+      cudaMalloc((void **)&d_W, nr * sizeof(cuComplex)) != cudaSuccess ||
+      cudaMalloc((void **)&d_H_step, h_step_cnt * sizeof(cuComplex)) != cudaSuccess ||
+      cudaMalloc((void **)&d_ycoeff, (size_t)R * (size_t)m_max * sizeof(cuComplex)) != cudaSuccess ||
+      cudaMalloc((void **)&d_Xr, nr * sizeof(__half)) != cudaSuccess ||
+      cudaMalloc((void **)&d_Xi, nr * sizeof(__half)) != cudaSuccess ||
+      cudaMalloc((void **)&d_Yr, nr * sizeof(float)) != cudaSuccess ||
+      cudaMalloc((void **)&d_Yi, nr * sizeof(float)) != cudaSuccess ||
+      cudaMalloc((void **)&d_cs, (size_t)R * sizeof(float)) != cudaSuccess ||
+      cudaMalloc((void **)&d_norms, (size_t)R * sizeof(float)) != cudaSuccess ||
+      (nys_r > 0 && cudaMalloc((void **)&d_nys_c, (size_t)nys_r * (size_t)R * sizeof(cuComplex)) != cudaSuccess)) {
+    cleanup_g(); return false;
+  }
+
+  cudaMemsetAsync(dev32_x, 0, nr * sizeof(cuComplex), v2_stream);
+  v2_k_csl_col_norms<<<R, 256, 0, v2_stream>>>(N, R, dev32_rhs, d_norms);
+  std::vector<float> h_beta(R);
+  cudaMemcpyAsync(h_beta.data(), d_norms, (size_t)R * sizeof(float), cudaMemcpyDeviceToHost, v2_stream);
+  v2_k_csl_normalize_col<<<R, 256, 0, v2_stream>>>(N, R, dev32_rhs, d_norms, d_V);
+  cudaStreamSynchronize(v2_stream);
+
+  std::vector<cuComplex> h_H_all(R * (m_max + 1) * m_max);
+  std::vector<cuComplex> h_H_step(h_step_cnt);
+  std::vector<cuComplex> h_ycoeff((size_t)R * (size_t)m_max);
+
+  const cuComplex cone = make_cuComplex(1.0f, 0.0f), czero = make_cuComplex(0.0f, 0.0f);
+  int used_iters = 0;
+  double max_rel = 1.0;
+
+  for (int j = 0; j < m_max; ++j) {
+    const cuComplex *d_Vj = d_V + (size_t)j * nr;
+    cuComplex *d_Zj = d_Z + (size_t)j * nr;
+
+    // 1. Right preconditioner Z_j = (I + U_tilde * V_nys^H) * M_CSL^{-1} * V_j (Cgetrs or FP16-TC)
+    if (!v2_csl_apply_M(N, R, false, d_Vj, d_Zj, d_Xr, d_Xi, d_Yr, d_Yi, d_cs)) {
+      cleanup_g(); return false;
+    }
+    if (nys_r > 0) {
+      cublasSetMathMode(v2_blas, CUBLAS_DEFAULT_MATH);
+      if (cublasCgemm(v2_blas, CUBLAS_OP_C, CUBLAS_OP_N, nys_r, R, N, &cone,
+                      v2_csl_cache.d_V_nys, N, d_Zj, N, &czero, d_nys_c, nys_r) != CUBLAS_STATUS_SUCCESS ||
+          cublasCgemm(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, N, R, nys_r, &cone,
+                      v2_csl_cache.d_U_tilde, N, d_nys_c, nys_r, &cone, d_Zj, N) != CUBLAS_STATUS_SUCCESS) {
+        cleanup_g(); return false;
+      }
+    }
+
+    // 2. Matrix-vector product W = A * Z_j in FP32 (TF32/FP32)
+    cublasSetMathMode(v2_blas, CUBLAS_DEFAULT_MATH);
+    if (cublasCgemm(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, N, R, N, &cone,
+                    v2_matrix, N, d_Zj, N, &czero, d_W, N) != CUBLAS_STATUS_SUCCESS) {
+      cleanup_g(); return false;
+    }
+
+    // 3. Simultaneous per-RHS Modified Gram-Schmidt orthogonalization
+    v2_k_csl_gmres_mgs_step<<<R, 256, 0, v2_stream>>>(N, R, j, m_max, d_V, d_W, d_H_step);
+    if (cudaMemcpyAsync(h_H_step.data(), d_H_step, h_step_cnt * sizeof(cuComplex),
+                        cudaMemcpyDeviceToHost, v2_stream) != cudaSuccess ||
+        cudaStreamSynchronize(v2_stream) != cudaSuccess) {
+      cleanup_g(); return false;
+    }
+
+    used_iters = j + 1;
+    max_rel = 0.0;
+    for (int r = 0; r < R; ++r) {
+      for (int i = 0; i <= j + 1; ++i) {
+        h_H_all[((size_t)r * (size_t)m_max + (size_t)j) * (size_t)(m_max + 1) + (size_t)i] =
+            h_H_step[(size_t)r * (size_t)(m_max + 1) + (size_t)i];
+      }
+      const double rel_r = v2_csl_solve_hess_ls(
+          used_iters, m_max, h_beta[r],
+          h_H_all.data() + (size_t)r * (size_t)m_max * (size_t)(m_max + 1),
+          h_ycoeff.data() + (size_t)r * (size_t)m_max);
+      if (rel_r > max_rel) max_rel = rel_r;
+    }
+    if (max_rel <= tol) break;
+  }
+
+  cudaMemcpyAsync(d_ycoeff, h_ycoeff.data(), (size_t)R * (size_t)m_max * sizeof(cuComplex),
+                  cudaMemcpyHostToDevice, v2_stream);
+  v2_k_csl_fgmres_accum_x<<<(int)((nr + 255) / 256), 256, 0, v2_stream>>>(
+      N, R, used_iters, m_max, d_Z, d_ycoeff, dev32_x);
+  const bool ok = (cudaStreamSynchronize(v2_stream) == cudaSuccess);
+  cleanup_g();
+  out_iters = used_iters;
+  out_rel_res = max_rel;
+  return ok && (max_rel <= tol);
+}
+
+__global__ void v2_matvec_col_block_kernel(
+    int n, int nc, int col0, int absorber, int nl, int ngaunt, int maxlocal,
+    const int *__restrict__ row_atom, const int *__restrict__ row_l, const int *__restrict__ row_m,
+    const int *__restrict__ row_gntcol, const cuComplex *__restrict__ row_tlk,
+    const int *__restrict__ col_l, const int *__restrict__ col_m, const int *__restrict__ col_ind,
+    const cuComplex *__restrict__ ypair, const cuComplex *__restrict__ hpair,
+    const cuComplex *__restrict__ attpair, const float *__restrict__ gnt,
+    int R, const cuComplex *__restrict__ dev_x, cuComplex *__restrict__ dev_res) {
+  const int row = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row >= n) return;
+  for (int r0 = 0; r0 < R; r0 += 16) {
+    const int rcnt = (R - r0 < 16) ? (R - r0) : 16;
+    float sr[16];
+    float si[16];
+    #pragma unroll
+    for (int rl = 0; rl < 16; ++rl) { sr[rl] = 0.0f; si[rl] = 0.0f; }
+    for (int c = 0; c < nc; ++c) {
+      const cuComplex a = v2_assemble_elem(
+          row, c, col0, absorber, nl, ngaunt, maxlocal,
+          row_atom, row_l, row_m, row_gntcol, row_tlk,
+          col_l, col_m, col_ind, ypair, hpair, attpair, gnt);
+      for (int rl = 0; rl < rcnt; ++rl) {
+        const cuComplex xv = dev_x[(size_t)(r0 + rl) * (size_t)n + (size_t)(col0 + c)];
+        sr[rl] += a.x * xv.x - a.y * xv.y;
+        si[rl] += a.x * xv.y + a.y * xv.x;
+      }
+    }
+    for (int rl = 0; rl < rcnt; ++rl) {
+      const size_t idx = (size_t)(r0 + rl) * (size_t)n + (size_t)row;
+      const cuComplex cur = dev_res[idx];
+      dev_res[idx] = make_cuComplex(cur.x - sr[rl], cur.y - si[rl]);
+    }
+  }
+}
+
+static bool v2_sym_blr_matfree_residual(
+    int N, int R, const cuComplex *dev_b, const cuComplex *dev_x,
+    cuComplex *dev_res, double &out_rel_res) {
+  if (!v2_gpu_pairs_ready || !v2_atom_xyz || !v2_atom_lm || !v2_row_atom || v2_cur_tasks.empty())
+    return false;
+  const size_t count = (size_t)N * (size_t)R;
+  if (cudaMemcpyAsync(dev_res, dev_b, count * sizeof(cuComplex), cudaMemcpyDeviceToDevice, v2_stream) != cudaSuccess)
+    return false;
+
+  const size_t y_stride_batch = (size_t)(2 * v2_nl + 1) * (size_t)(4 * v2_nl + 1) * (size_t)v2_natoms;
+  const size_t h_stride_batch = (size_t)(2 * v2_nl + 1) * (size_t)v2_natoms;
+  const size_t a_stride_batch = (size_t)v2_natoms;
+  cuComplex *d_batch_y = NULL, *d_batch_h = NULL, *d_batch_a = NULL;
+  int *dcl = NULL, *dcm = NULL, *dci = NULL;
+  float *d_bnrm = NULL, *d_rnrm = NULL;
+
+  auto cleanup_mf = [&]() {
+    if (d_rnrm) cudaFree(d_rnrm);
+    if (d_bnrm) cudaFree(d_bnrm);
+    if (dci) cudaFree(dci);
+    if (dcm) cudaFree(dcm);
+    if (dcl) cudaFree(dcl);
+    if (d_batch_a) cudaFree(d_batch_a);
+    if (d_batch_h) cudaFree(d_batch_h);
+    if (d_batch_y) cudaFree(d_batch_y);
+  };
+
+  if (cudaMalloc((void **)&dcl, (size_t)v2_maxlocal * sizeof(int)) != cudaSuccess ||
+      cudaMalloc((void **)&dcm, (size_t)v2_maxlocal * sizeof(int)) != cudaSuccess ||
+      cudaMalloc((void **)&dci, (size_t)v2_maxlocal * sizeof(int)) != cudaSuccess ||
+      cudaMalloc((void **)&d_bnrm, (size_t)R * sizeof(float)) != cudaSuccess ||
+      cudaMalloc((void **)&d_rnrm, (size_t)R * sizeof(float)) != cudaSuccess) {
+    cleanup_mf(); return false;
+  }
+
+  int batch_max = 0;
+  for (int b : {4, 2, 1}) {
+    const size_t sb = (size_t)b;
+    if (cudaMalloc((void **)&d_batch_y, sb * y_stride_batch * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_batch_h, sb * h_stride_batch * sizeof(cuComplex)) == cudaSuccess &&
+        cudaMalloc((void **)&d_batch_a, sb * a_stride_batch * sizeof(cuComplex)) == cudaSuccess) {
+      batch_max = b;
+      break;
+    }
+    cudaGetLastError();
+    if (d_batch_y) { cudaFree(d_batch_y); d_batch_y = NULL; }
+    if (d_batch_h) { cudaFree(d_batch_h); d_batch_h = NULL; }
+    if (d_batch_a) { cudaFree(d_batch_a); d_batch_a = NULL; }
+  }
+  if (batch_max == 0) { cleanup_mf(); return false; }
+
+  std::vector<int> col_l(v2_maxlocal), col_m(v2_maxlocal), col_ind(v2_maxlocal);
+  const int pblocks = (v2_natoms + 31) / 32;
+  const int rblocks = (N + 255) / 256;
+  const int ntasks = (int)v2_cur_tasks.size();
+  int cached_lmj = -1;
+
+  for (int base = 0; base < ntasks; base += batch_max) {
+    const int bcount = (ntasks - base < batch_max) ? (ntasks - base) : batch_max;
+    V2PairBatch batch{};
+    batch.count = bcount;
+    for (int bi = 0; bi < bcount; ++bi) {
+      batch.jatl[bi] = v2_cur_tasks[base + bi].jatl;
+      batch.lmj[bi] = v2_cur_tasks[base + bi].lmj;
+    }
+    const dim3 pgrid((unsigned int)pblocks, (unsigned int)bcount);
+    v2_eval_pair_yh_att_fp32_batch_kernel<<<pgrid, 32, 0, v2_stream>>>(
+        batch, v2_natoms, v2_nl, (float)v2_vk_re, (float)v2_vk_im,
+        v2_atom_xyz, v2_atom_lm,
+        d_batch_y, y_stride_batch, d_batch_h, h_stride_batch, d_batch_a, a_stride_batch);
+    for (int bi = 0; bi < bcount; ++bi) {
+      const V2CslTask &t = v2_cur_tasks[base + bi];
+      if (t.lmj != cached_lmj) {
+        int pos = 0;
+        for (int lj = 0; lj <= t.lmj; ++lj) {
+          const int ilj = lj * lj + lj + 1;
+          for (int mj = -lj; mj <= lj; ++mj) {
+            col_l[pos] = lj; col_m[pos] = mj; col_ind[pos] = ilj + mj; ++pos;
+          }
+        }
+        cached_lmj = t.lmj;
+      }
+      if (cudaMemcpyAsync(dcl, col_l.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream) != cudaSuccess ||
+          cudaMemcpyAsync(dcm, col_m.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream) != cudaSuccess ||
+          cudaMemcpyAsync(dci, col_ind.data(), (size_t)t.nc * sizeof(int), cudaMemcpyHostToDevice, v2_stream) != cudaSuccess) {
+        cleanup_mf(); return false;
+      }
+      const cuComplex *dy = d_batch_y + (size_t)bi * y_stride_batch;
+      const cuComplex *dh = d_batch_h + (size_t)bi * h_stride_batch;
+      const cuComplex *da = d_batch_a + (size_t)bi * a_stride_batch;
+      v2_matvec_col_block_kernel<<<rblocks, 256, 0, v2_stream>>>(
+          N, t.nc, t.col0, t.jatl, v2_nl, v2_ngaunt, v2_maxlocal,
+          v2_row_atom, v2_row_l, v2_row_m, v2_row_gntcol, v2_row_tlk,
+          dcl, dcm, dci, dy, dh, da, v2_gnt, R, dev_x, dev_res);
+    }
+  }
+
+  v2_k_csl_col_norms<<<R, 256, 0, v2_stream>>>(N, R, dev_b, d_bnrm);
+  v2_k_csl_col_norms<<<R, 256, 0, v2_stream>>>(N, R, dev_res, d_rnrm);
+  std::vector<float> h_b(R), h_r(R);
+  const bool ok =
+      cudaMemcpyAsync(h_b.data(), d_bnrm, (size_t)R * sizeof(float), cudaMemcpyDeviceToHost, v2_stream) == cudaSuccess &&
+      cudaMemcpyAsync(h_r.data(), d_rnrm, (size_t)R * sizeof(float), cudaMemcpyDeviceToHost, v2_stream) == cudaSuccess &&
+      cudaStreamSynchronize(v2_stream) == cudaSuccess;
+  cleanup_mf();
+  if (!ok) return false;
+  double max_rel = 0.0;
+  for (int r = 0; r < R; ++r) {
+    if (h_b[r] > 1e-24f) {
+      const double rel = (double)h_r[r] / (double)h_b[r];
+      if (rel > max_rel) max_rel = rel;
+    }
+  }
+  out_rel_res = max_rel;
+  return true;
+}
+
+static void v2_release_pair_coords(void) {
+  if (v2_atom_xyz) { cudaFree(v2_atom_xyz); v2_atom_xyz = NULL; }
+  if (v2_atom_lm) { cudaFree(v2_atom_lm); v2_atom_lm = NULL; }
+  if (v2_gpu_pairs_ready && !v2_async_build) {
+    if (v2_ypair) { cudaFree(v2_ypair); v2_ypair = NULL; }
+    if (v2_hpair) { cudaFree(v2_hpair); v2_hpair = NULL; }
+    if (v2_attpair) { cudaFree(v2_attpair); v2_attpair = NULL; }
+  }
+  v2_gpu_pairs_ready = 0;
+}
+
+static void v2_csl_solve_all(int N, int R, const cuDoubleComplex *b, cuDoubleComplex *x) {
+  const double t0 = v2_now();
+  const size_t count = (size_t)N * (size_t)R;
+  const double dk_max = v2_csl_env_double("MSSPEC_V2_CSL_DK_MAX", 0.30);
+  const double tol = v2_csl_env_double("MSSPEC_V2_CSL_TOL", 5.0e-4);
+  const int m_max = v2_csl_env_int("MSSPEC_V2_CSL_MMAX", 32);
+
+  cuComplex *host32 = (cuComplex *)malloc(count * sizeof(cuComplex));
+  cuComplex *dev_rhs = NULL, *dev_x = NULL;
+  if (!host32 ||
+      cudaMalloc((void **)&dev_rhs, count * sizeof(cuComplex)) != cudaSuccess ||
+      cudaMalloc((void **)&dev_x, count * sizeof(cuComplex)) != cudaSuccess) {
+    v2_fail("csl_malloc", N);
+  }
+  for (size_t i = 0; i < count; ++i) host32[i] = make_cuComplex((float)b[i].x, (float)b[i].y);
+  V2_CHECK(cudaMemcpyAsync(dev_rhs, host32, count * sizeof(cuComplex), cudaMemcpyHostToDevice, v2_stream), "csl_rhs_h2d");
+
+  const double dk_cur = fabs(v2_vk_re - v2_csl_cache.k_anchor_re);
+  int is_hit = (v2_csl_cache.valid && v2_csl_cache.n == N &&
+                v2_csl_cache.natoms == v2_natoms && v2_csl_cache.nl == v2_nl &&
+                v2_csl_cache.ngaunt == v2_ngaunt && v2_csl_cache.maxlocal == v2_maxlocal &&
+                v2_csl_cache.h_xyz == v2_cur_xyz && dk_cur <= dk_max) ? 1 : 0;
+
+  double dk_report = is_hit ? dk_cur : 0.0;
+  const int promote_hit = v2_csl_env_int("MSSPEC_V2_CSL_PROMOTE_HIT", 2);
+  if (!is_hit) {
+    if (!v2_csl_build_anchor(N)) v2_fail("csl_build_anchor", N);
+  } else {
+    v2_csl_cache.hit_count += 1;
+    if (promote_hit > 0 && v2_csl_cache.hit_count >= promote_hit && v2_csl_cache.d_Mr == NULL) {
+      v2_csl_promote_fp16(N);  // best-effort lazy FP16 promotion (falls back to LU if tight VRAM)
+    }
+  }
+  int iters = 0;
+  double rel_res = 1.0;
+  bool conv = v2_csl_run_fgmres(N, R, dev_rhs, dev_x, tol, m_max, iters, rel_res);
+  if (!conv && is_hit) {
+    // Refresh anchor cleanly if resonance shifted sharply inside dk_max
+    is_hit = 0;
+    dk_report = 0.0;
+    if (!v2_csl_build_anchor(N)) v2_fail("csl_refresh_anchor", N);
+    conv = v2_csl_run_fgmres(N, R, dev_rhs, dev_x, tol, m_max, iters, rel_res);
+  }
+  if (!conv) {
+    // Fallback to direct exact LU on v2_matrix if GMRES ever stalls beyond m_max
+    v2_factor(N);
+    V2_CHECK(cudaMemcpy(dev_x, dev_rhs, count * sizeof(cuComplex), cudaMemcpyDeviceToDevice), "csl_fb_copy");
+    v2_solve32(N, R, dev_x, 0);
+    rel_res = 0.0;
+  }
+
+  V2_CHECK(cudaMemcpy(host32, dev_x, count * sizeof(cuComplex), cudaMemcpyDeviceToHost), "csl_x_d2h");
+  for (size_t i = 0; i < count; ++i) {
+    x[i].x = (double)host32[i].x;
+    x[i].y = (double)host32[i].y;
+    if (!isfinite(x[i].x) || !isfinite(x[i].y)) v2_fail("csl_nonfinite", N);
+  }
+  cudaFree(dev_x);
+  cudaFree(dev_rhs);
+  free(host32);
+  const double solve_s = v2_now() - t0;
+
+  fprintf(stderr,
+          "MSSPEC_V2_CSL_RECYCLE hit=%d fp16=%d n=%d k_re=%.4f dk=%.4f nys_r=%d iters=%d solve_s=%.6f rel_res=%.3e\n",
+          is_hit, (v2_csl_cache.d_Mr != NULL) ? 1 : 0, N, v2_vk_re, dk_report, v2_csl_cache.nys_r, iters, solve_s, rel_res);
+  fprintf(stderr,
+          "MSSPEC_V2_GPU method=%s n=%d nrhs=%d init_wait_s=%.6f "
+          "build_s=%.6f lu_s=%.6f refine_iters=0 refine_s=0.000000 "
+          "gpu_build=1 early_start=%d copy_s=0.000000\n",
+          v2_method_name, N, R, v2_init_wait, v2_build_s, solve_s,
+          v2_thread_started ? 1 : 0);
+  fflush(stderr);
 }
 
 extern "C" void msspec_v2_gpu_begin_(
@@ -940,9 +1963,6 @@ extern "C" void msspec_v2_gpu_begin_(
   v2_method = v2_parse_method(v2_method_name);
   if (v2_method == V2_NONE) v2_fail("unknown_method", *n);
   v2_use_magma = v2_is_magma(v2_method);
-#ifdef MSSPEC_NO_MAGMA
-  if (v2_use_magma) v2_fail("magma_not_compiled", *n);
-#endif
   v2_cpu_build_requested = v2_env_is("MSSPEC_V2_GPU_BUILD", "0");
   v2_cpu_build = 0;
   if (v2_cpu_build_requested && v2_refines())
@@ -978,14 +1998,27 @@ extern "C" void msspec_v2_gpu_begin_(
       v2_maxlocal <= 0)
     v2_fail("bad_dimensions", v2_n);
 
+  const int csl_max_n = v2_csl_env_int("MSSPEC_V2_CSL_MAX_N", 8192);
+  v2_csl_active = (v2_env_is("MSSPEC_V2_CSL_RECYCLE", "1") &&
+                   !v2_cpu_build_requested && !v2_refines() &&
+                   !v2_is_magma_host(v2_method) && !v2_use_magma &&
+                   v2_n <= csl_max_n) ? 1 : 0;
+  if (v2_csl_active &&
+      (!v2_csl_cache.valid || v2_csl_cache.n != v2_n ||
+       v2_csl_cache.natoms != v2_natoms || v2_csl_cache.nl != v2_nl ||
+       v2_csl_cache.ngaunt != v2_ngaunt || v2_csl_cache.maxlocal != v2_maxlocal)) {
+    v2_csl_free();
+  }
+
   const int is_sym_method =
+      !v2_csl_active &&
       (v2_method == V2_SYM_LBLOCK_FP16_INT8 || v2_method == V2_SYM_FP16_LDLT) &&
       !v2_cpu_build_requested;
-  const double lblock_tau = (v2_method == V2_LBLOCK_FP16_INT8 && !v2_cpu_build_requested)
+  const double lblock_tau = (!v2_csl_active && v2_method == V2_LBLOCK_FP16_INT8 && !v2_cpu_build_requested)
                                 ? lblock_lu::env_tau() : 0.0;
-  v2_async_build = (v2_is_fp16_unrefined(v2_method) && !v2_cpu_build_requested);
+  v2_async_build = (!v2_csl_active) && (v2_is_fp16_unrefined(v2_method) && !v2_cpu_build_requested);
 
-  if (!v2_is_fp16_solver(v2_method) && v2_solver == NULL) {
+  if ((v2_csl_active || !v2_is_fp16_solver(v2_method)) && v2_solver == NULL) {
     if (cusolverDnCreate(&v2_solver) != CUSOLVER_STATUS_SUCCESS ||
         cusolverDnSetStream(v2_solver, v2_stream) != CUSOLVER_STATUS_SUCCESS)
       v2_fail("init:cusolver_lazy", v2_n);
@@ -1025,7 +2058,7 @@ extern "C" void msspec_v2_gpu_begin_(
   }
   if (v2_lblock_active || v2_sym_lblock_active) {
     /* factorization workspace is deferred until after compute_schur */
-  } else if (v2_is_fp16_solver(v2_method)) {
+  } else if (!v2_csl_active && v2_is_fp16_solver(v2_method)) {
     /* FP16 matrix (4 n^2 bytes) and blocked LU workspace; no FP32 n x n matrix */
     if (!half_lu::alloc(v2_hl, v2_n, v2_stream, v2_blas, v2_lt))
       v2_fail("half_lu_alloc", v2_n);
@@ -1039,7 +2072,7 @@ extern "C" void msspec_v2_gpu_begin_(
       v2_budget_req("half_lu_piv_ppiv_info", 4 * N + 4 * (size_t)v2_hl.nb + 4);
       v2_budget("half_lu_all", 0);
     }
-  } else if (v2_is_magma_host(v2_method)) {
+  } else if (!v2_csl_active && v2_is_magma_host(v2_method)) {
     /* magma_host_*: FP32 matrix in pinned host memory (8 n^2 bytes). No device matrix, no cuSOLVER work area. */
     const size_t nn = (size_t)v2_n * (size_t)v2_n;
     v2_budget_req("host_matrix_pinned", nn * sizeof(cuComplex));
@@ -1070,7 +2103,7 @@ extern "C" void msspec_v2_gpu_begin_(
   if (v2_lblock_active || v2_sym_lblock_active) {
     v2_tile = NULL;
     v2_tile_owned = 0;
-  } else if (v2_is_fp16_solver(v2_method)) {
+  } else if (!v2_csl_active && v2_is_fp16_solver(v2_method)) {
     if (!v2_refines() && !v2_cpu_build_requested) {
       v2_tile = NULL;
       v2_tile_owned = 0;
@@ -1110,7 +2143,7 @@ extern "C" void msspec_v2_gpu_begin_(
       v2_slots[s].in_use = 0;
     }
     v2_budget("own_async_slots", 2 * v2_slot_bytes);
-  } else if (v2_shared_pair_set(v2_method)) {
+  } else if (!v2_csl_active && v2_shared_pair_set(v2_method)) {
     /* own_*, magma_host_*: the pair arrays of one column are the same size for every column (V1 ypair_count, hpair_count, natoms) */
     v2_ny = (size_t)(2 * v2_nl + 1) * (size_t)(4 * v2_nl + 1) * (size_t)v2_natoms;
     v2_nh = (size_t)(2 * v2_nl + 1) * (size_t)v2_natoms;
@@ -1124,7 +2157,7 @@ extern "C" void msspec_v2_gpu_begin_(
     v2_budget("own_pair_set", (v2_ny + v2_nh + v2_na) * sizeof(cuComplex));
   }
 
-  if (!v2_lblock_active && !v2_sym_lblock_active) {
+  if ((!v2_lblock_active && !v2_sym_lblock_active) || (v2_sym_lblock_active && v2_sym_lb.use_blr)) {
     V2_CHECK(cudaMalloc((void **)&v2_row_atom, (size_t)v2_n * sizeof(int)),
              "cudaMalloc_row_atom");
     V2_CHECK(cudaMalloc((void **)&v2_row_l, (size_t)v2_n * sizeof(int)),
@@ -1195,6 +2228,11 @@ extern "C" void msspec_v2_gpu_set_coords_(
            "memcpy_atom_lm");
   v2_vk_re = vk->x;
   v2_vk_im = vk->y;
+  if (v2_csl_active) {
+    v2_cur_xyz.assign(coords3, coords3 + (size_t)v2_natoms * 3ULL);
+  }
+  if (v2_sym_lblock_active && !sym_lblock_lu::set_morton_coords(v2_sym_lb, *natoms, coords3))
+    v2_fail_half("sym_lblock_morton", v2_n);
   v2_gpu_pairs_ready = 1;
   if (can_use_gpu_pairs) *can_use_gpu_pairs = 1;
 }
@@ -1263,6 +2301,7 @@ extern "C" void msspec_v2_gpu_column_coords_(
     return;
   }
 
+  /* Non-async unrefined (e.g. cusolver_unrefined / magma_unrefined): shared pair buffer */
   if (v2_ypair == NULL) {
     const size_t l_count = (size_t)(2 * v2_nl + 1);
     const size_t m_count = (size_t)(4 * v2_nl + 1);
@@ -1315,6 +2354,9 @@ extern "C" void msspec_v2_gpu_assemble_all_coords_(
   struct AtomTask { int col0; int nc; int jatl; int lmj; };
   std::vector<AtomTask> tasks;
   tasks.reserve((size_t)*kpair_n);
+  v2_cur_tasks.clear();
+  const int need_all_tasks = (v2_csl_active || (v2_sym_lblock_active && v2_sym_lb.use_blr)) ? 1 : 0;
+  if (need_all_tasks) v2_cur_tasks.reserve((size_t)*kpair_n);
   int col0 = 0;
   for (int i = 0; i < *kpair_n; ++i) {
     const int jatl = kat_list[i];
@@ -1322,12 +2364,28 @@ extern "C" void msspec_v2_gpu_assemble_all_coords_(
     const int nc = (lmj + 1) * (lmj + 1);
     if (nc <= 0 || nc > v2_maxlocal || col0 + nc > v2_n || jatl < 1 || jatl > v2_natoms)
       v2_fail("bad_all_coords_atom", v2_n);
+    if (need_all_tasks) {
+      v2_cur_tasks.push_back({col0, nc, jatl, lmj});
+    }
     if (!v2_sym_lblock_active || sym_lblock_lu::has_L_cols(v2_sym_lb, col0, nc)) {
       tasks.push_back({col0, nc, jatl, lmj});
     }
     col0 += nc;
   }
   if (col0 != v2_n) v2_fail("bad_all_coords_total_cols", v2_n);
+  if (v2_sym_lblock_active && v2_sym_lb.use_blr) {
+    std::sort(tasks.begin(), tasks.end(), [&](const AtomTask &a, const AtomTask &b) {
+      auto min_slot = [&](const AtomTask &t) -> int {
+        int m = v2_sym_lb.n_L;
+        for (int c = 0; c < t.nc; ++c) {
+          int sl = v2_sym_lb.slot[t.col0 + c];
+          if (sl >= 0 && sl < m) m = sl;
+        }
+        return m;
+      };
+      return min_slot(a) < min_slot(b);
+    });
+  }
   if (tasks.empty()) {
     v2_build_s += v2_now() - t0;
     return;
@@ -1357,10 +2415,12 @@ extern "C" void msspec_v2_gpu_assemble_all_coords_(
 
   std::vector<int> col_l(v2_maxlocal), col_m(v2_maxlocal), col_ind(v2_maxlocal);
   int *dcl = NULL, *dcm = NULL, *dci = NULL;
-  if (!v2_async_build) {
-    V2_CHECK(cudaMalloc((void **)&dcl, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_accl");
-    V2_CHECK(cudaMalloc((void **)&dcm, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_accm");
-    V2_CHECK(cudaMalloc((void **)&dci, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_acci");
+  if (!v2_async_build || (!v2_sym_lblock_active && !v2_lblock_active)) {
+    if (!v2_async_build) {
+      V2_CHECK(cudaMalloc((void **)&dcl, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_accl");
+      V2_CHECK(cudaMalloc((void **)&dcm, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_accm");
+      V2_CHECK(cudaMalloc((void **)&dci, (size_t)v2_maxlocal * sizeof(int)), "cudaMalloc_acci");
+    }
   }
   const int host_lu = v2_is_magma_host(v2_method);
   const int pblocks = (v2_natoms + 31) / 32;
@@ -1761,17 +2821,12 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
   if (v2_cpu_build_requested != v2_cpu_build)
     v2_fail("build_mode_mismatch", N);
   if (v2_async_build || v2_gpu_pairs_ready) {
-    /* Wait for final async assembly tiles / GPU pair kernels before freeing pair coords & starting lu_s. */
+    /* Wait for final async assembly tiles / GPU pair kernels; keep pair coords until after CSL/BLR-IR. */
     const double t_tail0 = v2_now();
     V2_CHECK(cudaStreamSynchronize(v2_stream), "build_tail_sync");
-    if (v2_atom_xyz) { cudaFree(v2_atom_xyz); v2_atom_xyz = NULL; }
-    if (v2_atom_lm) { cudaFree(v2_atom_lm); v2_atom_lm = NULL; }
-    if (v2_gpu_pairs_ready && !v2_async_build) {
-      if (v2_ypair) { cudaFree(v2_ypair); v2_ypair = NULL; }
-      if (v2_hpair) { cudaFree(v2_hpair); v2_hpair = NULL; }
-      if (v2_attpair) { cudaFree(v2_attpair); v2_attpair = NULL; }
+    if (!v2_csl_active && !(v2_sym_lblock_active && v2_sym_lb.use_blr)) {
+      v2_release_pair_coords();
     }
-    v2_gpu_pairs_ready = 0;
     v2_build_s += v2_now() - t_tail0;
   }
   const size_t count = (size_t)N * (size_t)R;
@@ -1848,7 +2903,10 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
     v2_budget("sym_ldlt_all", 0);
     if (!sym_lblock_lu::solve_sym_lblock(v2_sym_lb, dev_XL, R))
       v2_fail_half("sym_lblock_solve_ldlt", N);
-    sym_lblock_lu::release_factor_bufs(v2_sym_lb);
+    const int blr_ir_max = v2_sym_lb.use_blr ? v2_csl_env_int("MSSPEC_V2_SYM_BLR_IR", 2) : 0;
+    if (!v2_sym_lb.use_blr || blr_ir_max <= 0) {
+      sym_lblock_lu::release_factor_bufs(v2_sym_lb);
+    }
     const double luL_s = v2_now() - t_luL0;
 
     const double t_bs0 = v2_now();
@@ -1865,46 +2923,137 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
     V2_CHECK(cudaMemcpy(host_XL, dev_XL, cnt_L * sizeof(cuComplex),
                         cudaMemcpyDeviceToHost), "memcpy_sym_xl");
 
-    // Unpermute, undo diag(P / s) -> multiply by (s / P), then apply exact U^H
-    for (int r = 0; r < R; ++r) {
-      cuDoubleComplex *xt = host_xtmp + (size_t)r * (size_t)N;
-      const cuComplex *xl = host_XL + (size_t)r * (size_t)n_L;
-      for (int i = 0; i < n_L; ++i) {
-        const int orig = v2_sym_lb.perm_L[i];
-        const cuDoubleComplex sp = v2_sym_lb.orig_s_over_P[orig];
-        const double vx = (double)xl[i].x, vy = (double)xl[i].y;
-        xt[orig] = make_cuDoubleComplex(sp.x * vx - sp.y * vy, sp.x * vy + sp.y * vx);
-      }
-      if (n_H > 0) {
-        const cuComplex *xh = host_XH + (size_t)r * (size_t)n_H;
-        const cuDoubleComplex *bh = host_BH + (size_t)r * (size_t)n_H;
-        for (int q = 0; q < n_H; ++q) {
-          const int orig = v2_sym_lb.perm_H[q];
+    auto unpermute_to_orig = [&](cuDoubleComplex *dst_x) {
+      for (int r = 0; r < R; ++r) {
+        cuDoubleComplex *xt = host_xtmp + (size_t)r * (size_t)N;
+        const cuComplex *xl = host_XL + (size_t)r * (size_t)n_L;
+        for (int i = 0; i < n_L; ++i) {
+          const int orig = v2_sym_lb.perm_L[i];
           const cuDoubleComplex sp = v2_sym_lb.orig_s_over_P[orig];
-          const double vx = (double)xh[q].x + bh[q].x;
-          const double vy = (double)xh[q].y + bh[q].y;
+          const double vx = (double)xl[i].x, vy = (double)xl[i].y;
           xt[orig] = make_cuDoubleComplex(sp.x * vx - sp.y * vy, sp.x * vy + sp.y * vx);
         }
-      }
-      cuDoubleComplex *xr = x + (size_t)r * (size_t)N;
-      for (int i = 0; i < N; ++i) {
-        const int m_i = v2_sym_lb.orig_m[i];
-        const int p_i = v2_sym_lb.orig_partner[i];
-        if (m_i == 0) {
-          xr[i] = xt[i];
-        } else if (m_i < 0) {
-          // (U^H * v)_neg = (v_pos - i * v_neg) / sqrt(2)
-          const cuDoubleComplex vi = xt[i], vp = xt[p_i];
-          xr[i] = make_cuDoubleComplex((vp.x + vi.y) * kInvSqrt2, (vp.y - vi.x) * kInvSqrt2);
-        } else {
-          // (U^H * v)_pos = (-1)^m * (v_pos + i * v_neg) / sqrt(2)
-          const double sgn = ((abs(m_i) & 1) != 0) ? -1.0 : 1.0;
-          const cuDoubleComplex vi = xt[i], vp = xt[p_i];
-          xr[i] = make_cuDoubleComplex(sgn * (vi.x - vp.y) * kInvSqrt2,
-                                       sgn * (vi.y + vp.x) * kInvSqrt2);
+        if (n_H > 0) {
+          const cuComplex *xh = host_XH + (size_t)r * (size_t)n_H;
+          const cuDoubleComplex *bh = host_BH + (size_t)r * (size_t)n_H;
+          for (int q = 0; q < n_H; ++q) {
+            const int orig = v2_sym_lb.perm_H[q];
+            const cuDoubleComplex sp = v2_sym_lb.orig_s_over_P[orig];
+            const double vx = (double)xh[q].x + bh[q].x;
+            const double vy = (double)xh[q].y + bh[q].y;
+            xt[orig] = make_cuDoubleComplex(sp.x * vx - sp.y * vy, sp.x * vy + sp.y * vx);
+          }
+        }
+        cuDoubleComplex *xr = dst_x + (size_t)r * (size_t)N;
+        for (int i = 0; i < N; ++i) {
+          const int m_i = v2_sym_lb.orig_m[i];
+          const int p_i = v2_sym_lb.orig_partner[i];
+          if (m_i == 0) {
+            xr[i] = xt[i];
+          } else if (m_i < 0) {
+            const cuDoubleComplex vi = xt[i], vp = xt[p_i];
+            xr[i] = make_cuDoubleComplex((vp.x + vi.y) * kInvSqrt2, (vp.y - vi.x) * kInvSqrt2);
+          } else {
+            const double sgn = ((abs(m_i) & 1) != 0) ? -1.0 : 1.0;
+            const cuDoubleComplex vi = xt[i], vp = xt[p_i];
+            xr[i] = make_cuDoubleComplex(sgn * (vi.x - vp.y) * kInvSqrt2,
+                                         sgn * (vi.y + vp.x) * kInvSqrt2);
+          }
         }
       }
+    };
+
+    unpermute_to_orig(x);
+
+    int ir_iters_done = 0;
+    double ir_rel_res = 0.0;
+    double ir_s = 0.0;
+    if (v2_sym_lb.use_blr && blr_ir_max > 0) {
+      const double t_ir0 = v2_now();
+      cuComplex *dev_b32 = NULL, *dev_x32 = NULL, *dev_res32 = NULL;
+      cuComplex *h_io32 = (cuComplex *)malloc(count * sizeof(cuComplex));
+      cuDoubleComplex *h_res64 = (cuDoubleComplex *)malloc(count * sizeof(cuDoubleComplex));
+      cuDoubleComplex *h_dx64 = (cuDoubleComplex *)malloc(count * sizeof(cuDoubleComplex));
+      if (h_io32 && h_res64 && h_dx64 &&
+          cudaMalloc((void **)&dev_b32, count * sizeof(cuComplex)) == cudaSuccess &&
+          cudaMalloc((void **)&dev_x32, count * sizeof(cuComplex)) == cudaSuccess &&
+          cudaMalloc((void **)&dev_res32, count * sizeof(cuComplex)) == cudaSuccess) {
+        for (size_t i = 0; i < count; ++i) h_io32[i] = make_cuComplex((float)b[i].x, (float)b[i].y);
+        V2_CHECK(cudaMemcpyAsync(dev_b32, h_io32, count * sizeof(cuComplex), cudaMemcpyHostToDevice, v2_stream), "ir_b");
+        for (int it = 0; it < blr_ir_max; ++it) {
+          for (size_t i = 0; i < count; ++i) h_io32[i] = make_cuComplex((float)x[i].x, (float)x[i].y);
+          V2_CHECK(cudaMemcpyAsync(dev_x32, h_io32, count * sizeof(cuComplex), cudaMemcpyHostToDevice, v2_stream), "ir_x");
+          if (!v2_sym_blr_matfree_residual(N, R, dev_b32, dev_x32, dev_res32, ir_rel_res)) break;
+          if (ir_rel_res <= 1.0e-3) break;
+          V2_CHECK(cudaMemcpy(h_io32, dev_res32, count * sizeof(cuComplex), cudaMemcpyDeviceToHost), "ir_res_d2h");
+          for (size_t i = 0; i < count; ++i) {
+            h_res64[i] = make_cuDoubleComplex((double)h_io32[i].x, (double)h_io32[i].y);
+          }
+          // Apply M_BLR^{-1} to h_res64
+          for (int r = 0; r < R; ++r) {
+            const cuDoubleComplex *br = h_res64 + (size_t)r * (size_t)N;
+            cuComplex *bl = host_XL + (size_t)r * (size_t)n_L;
+            cuDoubleComplex *bh = (n_H > 0) ? (host_BH + (size_t)r * (size_t)n_H) : NULL;
+            for (int i = 0; i < N; ++i) {
+              const int m_i = v2_sym_lb.orig_m[i];
+              const int p_i = v2_sym_lb.orig_partner[i];
+              double ub_x = br[i].x, ub_y = br[i].y;
+              if (m_i != 0) {
+                const double sgn = ((abs(m_i) & 1) != 0) ? -1.0 : 1.0;
+                if (m_i > 0) {
+                  ub_x = (br[p_i].x + sgn * br[i].x) * kInvSqrt2;
+                  ub_y = (br[p_i].y + sgn * br[i].y) * kInvSqrt2;
+                } else {
+                  const double dx = br[i].x - sgn * br[p_i].x;
+                  const double dy = br[i].y - sgn * br[p_i].y;
+                  ub_x = -dy * kInvSqrt2;
+                  ub_y = dx * kInvSqrt2;
+                }
+              }
+              const cuDoubleComplex ps = v2_sym_lb.orig_P_over_s[i];
+              const double bx = ps.x * ub_x - ps.y * ub_y;
+              const double by = ps.x * ub_y + ps.y * ub_x;
+              const int sl = v2_sym_lb.slot[i];
+              if (sl >= 0) bl[sl] = make_cuComplex((float)bx, (float)by);
+              else bh[-sl - 1] = make_cuDoubleComplex(bx, by);
+            }
+          }
+          V2_CHECK(cudaMemcpyAsync(dev_XL, host_XL, cnt_L * sizeof(cuComplex), cudaMemcpyHostToDevice, v2_stream), "ir_xl_h2d");
+          if (!sym_lblock_lu::solve_sym_lblock(v2_sym_lb, dev_XL, R)) break;
+          if (n_H > 0) {
+            if (!sym_lblock_lu::backsub_XH(v2_sym_lb, dev_XL, dev_XH, R)) break;
+            V2_CHECK(cudaMemcpy(host_XH, dev_XH, cnt_H * sizeof(cuComplex), cudaMemcpyDeviceToHost), "ir_xh_d2h");
+          }
+          V2_CHECK(cudaMemcpy(host_XL, dev_XL, cnt_L * sizeof(cuComplex), cudaMemcpyDeviceToHost), "ir_xl_d2h");
+          unpermute_to_orig(h_dx64);
+          for (size_t i = 0; i < count; ++i) {
+            x[i].x += h_dx64[i].x;
+            x[i].y += h_dx64[i].y;
+          }
+          ++ir_iters_done;
+        }
+        // Final residual check after last correction
+        if (ir_iters_done > 0) {
+          for (size_t i = 0; i < count; ++i) h_io32[i] = make_cuComplex((float)x[i].x, (float)x[i].y);
+          cudaMemcpyAsync(dev_x32, h_io32, count * sizeof(cuComplex), cudaMemcpyHostToDevice, v2_stream);
+          v2_sym_blr_matfree_residual(N, R, dev_b32, dev_x32, dev_res32, ir_rel_res);
+        }
+      }
+      if (dev_res32) cudaFree(dev_res32);
+      if (dev_x32) cudaFree(dev_x32);
+      if (dev_b32) cudaFree(dev_b32);
+      if (h_dx64) free(h_dx64);
+      if (h_res64) free(h_res64);
+      if (h_io32) free(h_io32);
+      ir_s = v2_now() - t_ir0;
+      fprintf(stderr, "MSSPEC_V2_SYM_BLR_IR iters=%d rel_res=%.3e ir_s=%.6f\n",
+              ir_iters_done, ir_rel_res, ir_s);
+      fflush(stderr);
     }
+    if (v2_sym_lb.use_blr && blr_ir_max > 0) {
+      sym_lblock_lu::release_factor_bufs(v2_sym_lb);
+    }
+    v2_release_pair_coords();
 
     if (dev_XH) cudaFree(dev_XH);
     cudaFree(dev_XL);
@@ -1926,11 +3075,17 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
             schur_s, luL_s, backsub_s);
     fprintf(stderr,
             "MSSPEC_V2_GPU method=%s n=%d nrhs=%d init_wait_s=%.6f "
-            "build_s=%.6f lu_s=%.6f refine_iters=0 refine_s=0.000000 "
+            "build_s=%.6f lu_s=%.6f refine_iters=%d refine_s=%.6f "
             "gpu_build=1 early_start=%d copy_s=0.000000\n",
             v2_method_name, N, R, v2_init_wait, v2_build_s, lu_s,
-            v2_thread_started ? 1 : 0);
+            ir_iters_done, ir_s, v2_thread_started ? 1 : 0);
     fflush(stderr);
+    return;
+  }
+
+  if (v2_csl_active) {
+    v2_csl_solve_all(N, R, b, x);
+    v2_release_pair_coords();
     return;
   }
 
@@ -2030,6 +3185,11 @@ extern "C" void msspec_v2_gpu_solve_(int *n, int *nrhs,
             v2_method_name, N, R, v2_init_wait, v2_build_s, lu_s,
             v2_thread_started ? 1 : 0);
     fflush(stderr);
+    return;
+  }
+
+  if (v2_csl_active) {
+    v2_csl_solve_all(N, R, b, x);
     return;
   }
 
@@ -2184,6 +3344,7 @@ __global__ void v2_k_eval_harsph_angles(
     attse_dir[ang] = make_cuComplex(attse_init, 0.0f);
   }
 
+  // Exact Condon-Shortley HARSPH rules (common_sub/harsph.f)
   const float sq4pi_inv = 0.282095f;
   const float sqr3_inv = 0.488602f;
   const float pi_f = 3.141593f;
