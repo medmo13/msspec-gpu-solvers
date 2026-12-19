@@ -1901,12 +1901,13 @@ static void v2_csl_solve_all(int N, int R, const cuDoubleComplex *b, cuDoubleCom
                 v2_csl_cache.h_xyz == v2_cur_xyz && dk_cur <= dk_max) ? 1 : 0;
 
   double dk_report = is_hit ? dk_cur : 0.0;
-  const int promote_hit = v2_csl_env_int("MSSPEC_V2_CSL_PROMOTE_HIT", 2);
+  const int promote_hit = v2_csl_env_int("MSSPEC_V2_CSL_PROMOTE_HIT", 3);
+  const int promote_min_nrhs = v2_csl_env_int("MSSPEC_V2_CSL_PROMOTE_MIN_NRHS", 1);
   if (!is_hit) {
     if (!v2_csl_build_anchor(N)) v2_fail("csl_build_anchor", N);
   } else {
     v2_csl_cache.hit_count += 1;
-    if (promote_hit > 0 && v2_csl_cache.hit_count >= promote_hit && v2_csl_cache.d_Mr == NULL) {
+    if (promote_hit > 0 && R >= promote_min_nrhs && v2_csl_cache.hit_count >= promote_hit && v2_csl_cache.d_Mr == NULL) {
       v2_csl_promote_fp16(N);  // best-effort lazy FP16 promotion (falls back to LU if tight VRAM)
     }
   }
@@ -3314,6 +3315,10 @@ struct V2AngleState {
 
   cuComplex *d_tau_em = nullptr;
   cuComplex *d_tau_scat = nullptr;
+  __half *d_tau_re = nullptr, *d_tau_im = nullptr;
+  float tau_scale = 0.0f;
+  int fp16_ready = 0;
+  int fp16_mode = -1; /* -1=auto, 0=off, 1=on */
   float *d_xoj = nullptr, *d_yoj = nullptr, *d_zoj = nullptr, *d_roj = nullptr;
   float *d_zsurfj = nullptr, *d_ctrois1 = nullptr, *d_ujj = nullptr;
   int *d_scat_jatl = nullptr;
@@ -3321,6 +3326,9 @@ struct V2AngleState {
   float *d_th = nullptr, *d_ph = nullptr, *d_da = nullptr;
   cuComplex *d_attse = nullptr, *d_ylm = nullptr, *d_w = nullptr;
   cuComplex *d_clm = nullptr, *d_famp = nullptr;
+  __half *d_w_re = nullptr, *d_w_im = nullptr;
+  float *d_w_scales = nullptr, *d_clm_re = nullptr, *d_clm_im = nullptr;
+  int cap_fp16 = 0;
 };
 
 static struct V2AngleState v2_ang;
@@ -3522,16 +3530,22 @@ static void v2_ang_free_scratch(void) {
   cf(v2_ang.d_th); cf(v2_ang.d_ph); cf(v2_ang.d_da);
   cf(v2_ang.d_attse); cf(v2_ang.d_ylm); cf(v2_ang.d_w);
   cf(v2_ang.d_clm); cf(v2_ang.d_famp);
+  cf(v2_ang.d_w_re); cf(v2_ang.d_w_im);
+  cf(v2_ang.d_w_scales); cf(v2_ang.d_clm_re); cf(v2_ang.d_clm_im);
   v2_ang.cap_angles = 0;
+  v2_ang.cap_fp16 = 0;
 }
 
 extern "C" void msspec_v2_gpu_angles_free_(void) {
   v2_ang_free_scratch();
   auto cf = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
   cf(v2_ang.d_tau_em); cf(v2_ang.d_tau_scat);
+  cf(v2_ang.d_tau_re); cf(v2_ang.d_tau_im);
   cf(v2_ang.d_xoj); cf(v2_ang.d_yoj); cf(v2_ang.d_zoj); cf(v2_ang.d_roj);
   cf(v2_ang.d_zsurfj); cf(v2_ang.d_ctrois1); cf(v2_ang.d_ujj);
   cf(v2_ang.d_scat_jatl);
+  v2_ang.tau_scale = 0.0f;
+  v2_ang.fp16_ready = 0;
   v2_ang.active = 0;
 }
 
@@ -3609,6 +3623,41 @@ extern "C" void msspec_v2_gpu_angles_init_(
     msspec_v2_gpu_angles_free_();
     return;
   }
+  const char *ang_fp16_env = getenv("MSSPEC_V2_GPU_ANGLES_FP16");
+  if (ang_fp16_env && strcmp(ang_fp16_env, "0") == 0) v2_ang.fp16_mode = 0;
+  else if (ang_fp16_env && strcmp(ang_fp16_env, "1") == 0) v2_ang.fp16_mode = 1;
+  else v2_ang.fp16_mode = -1;
+
+  v2_ang.fp16_ready = 0;
+  v2_ang.tau_scale = 0.0f;
+  if (v2_ang.fp16_mode != 0) {
+    const size_t tau_count = (size_t)v2_ang.nlm_max * (size_t)v2_ang.nlf_act * ns;
+    float mx = 0.0f;
+    for (size_t i = 0; i < tau_count; ++i) {
+      const float ar = fabsf(tau_scat[i].x);
+      const float ai = fabsf(tau_scat[i].y);
+      if (ar > mx) mx = ar;
+      if (ai > mx) mx = ai;
+    }
+    if (mx > 1e-20f &&
+        cudaMalloc((void **)&v2_ang.d_tau_re, tau_count * sizeof(__half)) == cudaSuccess &&
+        cudaMalloc((void **)&v2_ang.d_tau_im, tau_count * sizeof(__half)) == cudaSuccess) {
+      v2_ang.tau_scale = mx;
+      const int blks = (int)((tau_count + 255ULL) / 256ULL);
+      v2_k_csl_c32_to_planar_h16<<<(blks > 65535 ? 65535 : blks), 256, 0, v2_stream>>>(
+          tau_count, 1.0f / mx, v2_ang.d_tau_scat, v2_ang.d_tau_re, v2_ang.d_tau_im);
+      if (cudaGetLastError() == cudaSuccess) {
+        v2_ang.fp16_ready = 1;
+      } else {
+        cudaFree(v2_ang.d_tau_re); v2_ang.d_tau_re = nullptr;
+        cudaFree(v2_ang.d_tau_im); v2_ang.d_tau_im = nullptr;
+      }
+    } else {
+      cudaGetLastError();
+      if (v2_ang.d_tau_re) { cudaFree(v2_ang.d_tau_re); v2_ang.d_tau_re = nullptr; }
+      if (v2_ang.d_tau_im) { cudaFree(v2_ang.d_tau_im); v2_ang.d_tau_im = nullptr; }
+    }
+  }
   v2_ang.active = 1;
   if (enabled) *enabled = 1;
 }
@@ -3657,14 +3706,81 @@ extern "C" void msspec_v2_gpu_angles_eval_row_(
   V2_CHECK(cudaGetLastError(), "ang_w");
 
   const int M_gemm = v2_ang.nlm_max * v2_ang.nlf_act;
-  const cuComplex alpha = make_cuComplex(1.0f, 0.0f);
-  const cuComplex beta = make_cuComplex(0.0f, 0.0f);
-  if (cublasCgemm(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N,
-                  M_gemm, m_ang, v2_ang.n_scat,
-                  &alpha, v2_ang.d_tau_scat, M_gemm,
-                  v2_ang.d_w, v2_ang.n_scat,
-                  &beta, v2_ang.d_clm, M_gemm) != CUBLAS_STATUS_SUCCESS) {
-    v2_fail("ang_cublasCgemm", m_ang);
+  const size_t gemm_ops = (size_t)M_gemm * (size_t)m_ang * (size_t)v2_ang.n_scat;
+  bool use_fp16 = v2_ang.fp16_ready &&
+                  (v2_ang.fp16_mode == 1 ||
+                   (v2_ang.fp16_mode == -1 && gemm_ops >= 64ULL * 1024ULL * 1024ULL));
+  if (use_fp16 && m_ang > v2_ang.cap_fp16) {
+    auto cf = [](auto *&p) { if (p) { cudaFree(p); p = nullptr; } };
+    cf(v2_ang.d_w_re); cf(v2_ang.d_w_im);
+    cf(v2_ang.d_w_scales); cf(v2_ang.d_clm_re); cf(v2_ang.d_clm_im);
+    const int cap = v2_ang.cap_angles;
+    bool ok_fp16 =
+        cudaMalloc((void **)&v2_ang.d_w_re, (size_t)v2_ang.n_scat * (size_t)cap * sizeof(__half)) == cudaSuccess &&
+        cudaMalloc((void **)&v2_ang.d_w_im, (size_t)v2_ang.n_scat * (size_t)cap * sizeof(__half)) == cudaSuccess &&
+        cudaMalloc((void **)&v2_ang.d_w_scales, (size_t)cap * sizeof(float)) == cudaSuccess &&
+        cudaMalloc((void **)&v2_ang.d_clm_re, (size_t)M_gemm * (size_t)cap * sizeof(float)) == cudaSuccess &&
+        cudaMalloc((void **)&v2_ang.d_clm_im, (size_t)M_gemm * (size_t)cap * sizeof(float)) == cudaSuccess;
+    if (ok_fp16) {
+      v2_ang.cap_fp16 = cap;
+    } else {
+      cudaGetLastError();
+      cf(v2_ang.d_w_re); cf(v2_ang.d_w_im);
+      cf(v2_ang.d_w_scales); cf(v2_ang.d_clm_re); cf(v2_ang.d_clm_im);
+      v2_ang.cap_fp16 = 0;
+      use_fp16 = false;
+    }
+  }
+
+  if (use_fp16) {
+    v2_k_csl_col_scale_h16<<<m_ang, 256, 0, v2_stream>>>(
+        v2_ang.n_scat, m_ang, v2_ang.d_w, v2_ang.d_w_re, v2_ang.d_w_im, v2_ang.d_w_scales);
+    V2_CHECK(cudaGetLastError(), "ang_w_pack_h16");
+    const float f_one = 1.0f, f_neg = -1.0f, f_zero = 0.0f;
+    cublasStatus_t st = cublasGemmEx(
+        v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, M_gemm, m_ang, v2_ang.n_scat,
+        &f_one, v2_ang.d_tau_re, CUDA_R_16F, M_gemm,
+        v2_ang.d_w_re, CUDA_R_16F, v2_ang.n_scat,
+        &f_zero, v2_ang.d_clm_re, CUDA_R_32F, M_gemm,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st == CUBLAS_STATUS_SUCCESS)
+      st = cublasGemmEx(
+          v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, M_gemm, m_ang, v2_ang.n_scat,
+          &f_neg, v2_ang.d_tau_im, CUDA_R_16F, M_gemm,
+          v2_ang.d_w_im, CUDA_R_16F, v2_ang.n_scat,
+          &f_one, v2_ang.d_clm_re, CUDA_R_32F, M_gemm,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st == CUBLAS_STATUS_SUCCESS)
+      st = cublasGemmEx(
+          v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, M_gemm, m_ang, v2_ang.n_scat,
+          &f_one, v2_ang.d_tau_re, CUDA_R_16F, M_gemm,
+          v2_ang.d_w_im, CUDA_R_16F, v2_ang.n_scat,
+          &f_zero, v2_ang.d_clm_im, CUDA_R_32F, M_gemm,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st == CUBLAS_STATUS_SUCCESS)
+      st = cublasGemmEx(
+          v2_blas, CUBLAS_OP_N, CUBLAS_OP_N, M_gemm, m_ang, v2_ang.n_scat,
+          &f_one, v2_ang.d_tau_im, CUDA_R_16F, M_gemm,
+          v2_ang.d_w_re, CUDA_R_16F, v2_ang.n_scat,
+          &f_one, v2_ang.d_clm_im, CUDA_R_32F, M_gemm,
+          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) v2_fail("ang_cublasGemmEx_fp16", m_ang);
+    const size_t tot = (size_t)M_gemm * (size_t)m_ang;
+    const int ublks = (int)((tot + 255ULL) / 256ULL);
+    v2_k_csl_unpack_c32<<<(ublks > 65535 ? 65535 : ublks), 256, 0, v2_stream>>>(
+        M_gemm, m_ang, v2_ang.tau_scale, v2_ang.d_w_scales,
+        v2_ang.d_clm_re, v2_ang.d_clm_im, v2_ang.d_clm);
+    V2_CHECK(cudaGetLastError(), "ang_clm_unpack_c32");
+  } else {
+    const cuComplex alpha = make_cuComplex(1.0f, 0.0f);
+    const cuComplex beta = make_cuComplex(0.0f, 0.0f);
+    if (cublasCgemm(v2_blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                    M_gemm, m_ang, v2_ang.n_scat,
+                    &alpha, v2_ang.d_tau_scat, M_gemm,
+                    v2_ang.d_w, v2_ang.n_scat,
+                    &beta, v2_ang.d_clm, M_gemm) != CUBLAS_STATUS_SUCCESS) {
+      v2_fail("ang_cublasCgemm", m_ang);
+    }
   }
 
   const dim3 fg((unsigned int)v2_ang.nlf_act, (unsigned int)m_ang);
